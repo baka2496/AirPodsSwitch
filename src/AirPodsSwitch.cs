@@ -613,7 +613,24 @@ namespace AirPodsSwitch
                 assert(Math.Abs(LoudnessModel.NextFraction(0.5, 0.8, false) - 0.515) < 1e-9, "up step 1.5%");
                 assert(LoudnessModel.NextFraction(0.5, 0.8, true) == 0.5, "cap-only never raises");
                 assert(LoudnessModel.NextFraction(0.5, 0.505, false) == 0.5, "ignore tiny changes");
+                assert(LoudnessModel.NextFraction(0.354, 0.366, false) == 0.354, "within ~2 Bluetooth steps: hold, no 36%<->37% flapping");
                 assert(!LoudnessModel.IsValid(new LoudnessCalibration { Fractions = new[] { 0.5, 0.25 }, Db = new[] { 60.0, 70.0 } }), "unsorted table rejected");
+            });
+
+            test("DbBadgeRendering", () =>
+            {
+                // 圖示上的分貝數字：有數字時要畫出來（和沒數字的圖不同），40px 也不能出錯。
+                using (Bitmap plain = CompactSwitchWindow.RenderBitmap(40, true, false, false, false, false, 0))
+                using (Bitmap withDb = CompactSwitchWindow.RenderBitmap(40, true, false, false, false, false, 0, "68", false))
+                using (Bitmap locked = CompactSwitchWindow.RenderBitmap(40, true, false, false, false, false, 0, "70", true))
+                {
+                    int diff = 0;
+                    for (int y = 26; y < 40; y++) for (int x = 6; x < 34; x++) if (plain.GetPixel(x, y) != withDb.GetPixel(x, y)) diff++;
+                    assert(diff > 40, "badge must change the bottom of the icon (diff=" + diff + ")");
+                    assert(locked.Width == 40, "locked badge renders");
+                }
+                using (Bitmap muted = CompactSwitchWindow.RenderBitmap(40, true, true, false, false, false, 0, null, false))
+                    assert(muted.Width == 40, "no badge when muted");
             });
 
             test("LoopbackMeanSquare", () =>

@@ -20,6 +20,130 @@ namespace AirPodsSwitch
         public bool OnTop { get; set; }
         public int LockDb { get; set; }      // 固定分貝目標，0 = 關閉
         public bool CapOnly { get; set; }    // 只壓太大聲，不自動調大
+        public bool HideDb { get; set; }     // 不在圖示上顯示分貝
+    }
+
+    // 2026-12-13：右鍵選單改成深色，和浮動圖示、提示框同一套配色（預設白色選單太突兀）。
+    internal sealed class DarkMenuColors : ProfessionalColorTable
+    {
+        internal static readonly Color Back = Color.FromArgb(26, 30, 39);
+        internal static readonly Color Hover = Color.FromArgb(44, 53, 70);
+        internal static readonly Color Border = Color.FromArgb(62, 72, 92);
+        internal static readonly Color Line = Color.FromArgb(50, 58, 74);
+        internal static readonly Color Text = Color.FromArgb(232, 236, 244);
+        internal static readonly Color Dim = Color.FromArgb(140, 150, 170);
+        internal static readonly Color Accent = Color.FromArgb(104, 217, 157);
+        public override Color ToolStripDropDownBackground { get { return Back; } }
+        public override Color ImageMarginGradientBegin { get { return Back; } }
+        public override Color ImageMarginGradientMiddle { get { return Back; } }
+        public override Color ImageMarginGradientEnd { get { return Back; } }
+        public override Color MenuBorder { get { return Border; } }
+        public override Color MenuItemBorder { get { return Hover; } }
+        public override Color MenuItemSelected { get { return Hover; } }
+        public override Color MenuItemSelectedGradientBegin { get { return Hover; } }
+        public override Color MenuItemSelectedGradientEnd { get { return Hover; } }
+        public override Color MenuItemPressedGradientBegin { get { return Hover; } }
+        public override Color MenuItemPressedGradientEnd { get { return Hover; } }
+        public override Color SeparatorDark { get { return Line; } }
+        public override Color SeparatorLight { get { return Back; } }
+        public override Color CheckBackground { get { return Back; } }
+        public override Color CheckSelectedBackground { get { return Hover; } }
+        public override Color CheckPressedBackground { get { return Hover; } }
+        public override Color ButtonSelectedBorder { get { return Hover; } }
+    }
+
+    internal sealed class DarkMenuRenderer : ToolStripProfessionalRenderer
+    {
+        internal DarkMenuRenderer() : base(new DarkMenuColors()) { RoundedEdges = false; }
+
+        [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        // Windows 11：讓視窗（選單、提示框）有系統原生的圓角與柔和陰影；舊版 Windows 會安靜地忽略。
+        internal static void RoundCorners(Control control)
+        {
+            EventHandler apply = (s, e) => { try { int round = 2; DwmSetWindowAttribute(control.Handle, 33, ref round, sizeof(int)); } catch { } };
+            if (control.IsHandleCreated) apply(control, EventArgs.Empty);
+            control.HandleCreated += apply;
+        }
+
+        // 選到的那一項：內縮的圓角色塊，不要整條方形反白。
+        protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+        {
+            if (!e.Item.Selected || !e.Item.Enabled) return;
+            Rectangle r = new Rectangle(4, 1, e.Item.Width - 8, e.Item.Height - 2);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath path = new GraphicsPath())
+            {
+                int d = 10;
+                path.AddArc(r.Left, r.Top, d, d, 180, 90);
+                path.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+                path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+                path.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+                path.CloseFigure();
+                using (SolidBrush b = new SolidBrush(DarkMenuColors.Hover)) e.Graphics.FillPath(b, path);
+            }
+        }
+
+        // 外框交給 Windows 11 的圓角處理，自己不畫方框。
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e) { }
+
+        internal static void Apply(ContextMenuStrip menu)
+        {
+            RoundCorners(menu);
+            menu.Renderer = new DarkMenuRenderer();
+            menu.Font = new Font("Microsoft JhengHei UI", 10f);
+            menu.Padding = new Padding(2, 6, 2, 6);
+            menu.ShowImageMargin = true;
+            menu.ItemAdded += (s, e) => Style(e.Item);
+            foreach (ToolStripItem item in menu.Items) Style(item);
+        }
+
+        internal static void Style(ToolStripItem item)
+        {
+            ToolStripMenuItem m = item as ToolStripMenuItem;
+            if (m == null) return;
+            m.Padding = new Padding(4, 5, 4, 5);
+            if (m.DropDown != null)
+            {
+                RoundCorners(m.DropDown);
+                m.DropDown.Renderer = new DarkMenuRenderer();
+                m.DropDown.Font = new Font("Microsoft JhengHei UI", 10f);
+                m.DropDown.Padding = new Padding(2, 6, 2, 6);
+                m.DropDown.ItemAdded += (s, e) => Style(e.Item);
+                foreach (ToolStripItem sub in m.DropDownItems) Style(sub);
+            }
+        }
+
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = !e.Item.Enabled ? DarkMenuColors.Dim : ((e.Item as ToolStripMenuItem) != null && ((ToolStripMenuItem)e.Item).Checked ? DarkMenuColors.Accent : DarkMenuColors.Text);
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+        {
+            e.ArrowColor = DarkMenuColors.Dim;
+            base.OnRenderArrow(e);
+        }
+
+        protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+        {
+            int y = e.Item.Height / 2;
+            using (Pen pen = new Pen(DarkMenuColors.Line))
+                e.Graphics.DrawLine(pen, 10, y, e.Item.Width - 10, y);
+        }
+
+        // 勾選記號：綠色小勾，不要預設的藍色方框。
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+        {
+            Rectangle r = e.ImageRectangle;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (Pen pen = new Pen(DarkMenuColors.Accent, 2.2f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                e.Graphics.DrawLines(pen, new[] {
+                    new PointF(r.Left + r.Width * 0.22f, r.Top + r.Height * 0.52f),
+                    new PointF(r.Left + r.Width * 0.43f, r.Top + r.Height * 0.72f),
+                    new PointF(r.Left + r.Width * 0.80f, r.Top + r.Height * 0.30f) });
+        }
     }
 
     internal sealed class StatusBubble : Form
@@ -39,6 +163,7 @@ namespace AirPodsSwitch
             BackColor = Color.FromArgb(26, 30, 39);
             AutoScaleMode = AutoScaleMode.None;
             Controls.AddRange(new Control[] { title, body });
+            DarkMenuRenderer.RoundCorners(this);
             hide.Tick += (sender, e) => { hide.Stop(); Hide(); };
             EventHandler close = (sender, e) => { hide.Stop(); Hide(); };
             Click += close; title.Click += close; body.Click += close;
@@ -53,8 +178,6 @@ namespace AirPodsSwitch
             base.OnPaint(e);
             using (SolidBrush bar = new SolidBrush(accentColor))
                 e.Graphics.FillRectangle(bar, 0, 0, 4, Height);
-            using (Pen border = new Pen(Color.FromArgb(62, 72, 92), 1f))
-                e.Graphics.DrawRectangle(border, 0, 0, Width - 1, Height - 1);
         }
         internal string LastTitle { get; private set; }
         internal void ShowNear(Rectangle anchor, string heading, string text, Color color, int milliseconds)
@@ -135,6 +258,8 @@ namespace AirPodsSwitch
         private readonly ToolStripMenuItem capOnlyItem = new ToolStripMenuItem("只壓太大聲（不自動調大）") { CheckOnClick = true };
         private int lockDb;
         private bool capOnly;
+        private bool hideDbBadge;
+        private readonly ToolStripMenuItem showDbItem = new ToolStripMenuItem("圖示上顯示分貝") { CheckOnClick = true };
         private double? earDb;
         private double? lastContentDbfs;
         private DateTime nextLoudLog = DateTime.MinValue;
@@ -196,8 +321,8 @@ namespace AirPodsSwitch
             Location = KeepVisible(new Point(settings.X, settings.Y));
             TopMost = settings.OnTop;
 
-            connectItem = new ToolStripMenuItem("連回電腦    Ctrl+Alt+A", null, (sender, e) => StartAction("connect"));
-            disconnectItem = new ToolStripMenuItem("中斷電腦連線    Ctrl+Alt+D", null, (sender, e) => StartAction("disconnect"));
+            connectItem = new ToolStripMenuItem("連回電腦", null, (sender, e) => StartAction("connect")) { ShortcutKeyDisplayString = "Ctrl+Alt+A" };
+            disconnectItem = new ToolStripMenuItem("中斷電腦連線", null, (sender, e) => StartAction("disconnect")) { ShortcutKeyDisplayString = "Ctrl+Alt+D" };
             sizesItem = new ToolStripMenuItem("圖示大小");
             AddSize("小（40）", 40);
             AddSize("標準（48）", 48);
@@ -214,6 +339,9 @@ namespace AirPodsSwitch
             capOnly = settings.CapOnly;
             capOnlyItem.Checked = capOnly;
             capOnlyItem.CheckedChanged += (sender, e) => { capOnly = capOnlyItem.Checked; SaveSettings(); UpdateTip(); };
+            hideDbBadge = settings.HideDb;
+            showDbItem.Checked = !hideDbBadge;
+            showDbItem.CheckedChanged += (sender, e) => { hideDbBadge = !showDbItem.Checked; SaveSettings(); RenderLayered(); };
             BuildLockMenu();
             menu.Items.AddRange(new ToolStripItem[] {
                 connectItem, disconnectItem, new ToolStripSeparator(), lockItem, new ToolStripSeparator(),
@@ -222,13 +350,19 @@ namespace AirPodsSwitch
                 new ToolStripSeparator(), new ToolStripMenuItem("隱藏浮動圖示", null, (sender, e) => Hide()),
                 new ToolStripMenuItem("結束程式", null, (sender, e) => { allowExit = true; Close(); })
             });
-            ContextMenuStrip = menu;
+            DarkMenuRenderer.Apply(menu);
+            lockItem.DropDownOpening += (sender, e) => BuildLockMenu();
+            // 選單打開時不要讓圖示的說明框蓋在選單上面。
+            menu.Opening += (sender, e) => { tip.Active = false; };
+            menu.Closed += (sender, e) => { tip.Active = true; };
+
 
             ContextMenuStrip trayMenu = new ContextMenuStrip();
             trayMenu.Items.Add("顯示浮動圖示", null, (sender, e) => ShowWidget());
             trayMenu.Items.Add("連回電腦", null, (sender, e) => StartAction("connect"));
             trayMenu.Items.Add("中斷電腦連線", null, (sender, e) => StartAction("disconnect"));
             trayMenu.Items.Add("結束程式", null, (sender, e) => { allowExit = true; Close(); });
+            DarkMenuRenderer.Apply(trayMenu);
             tray = new NotifyIcon { Icon = LoadTrayIcon(), Text = "AirPods 一鍵切換", Visible = true, ContextMenuStrip = trayMenu };
             tray.MouseClick += (sender, e) => { if (e.Button == MouseButtons.Left) ShowWidget(); };
 
@@ -340,7 +474,7 @@ namespace AirPodsSwitch
         {
             // 被最小化時位置／大小是假的（0×0），存下去下次會跑到螢幕角落，所以不存。
             if (WindowState == FormWindowState.Minimized || ClientSize.Width < 40 || ClientSize.Height < 40) return;
-            try { File.WriteAllText(settingsPath, new JavaScriptSerializer().Serialize(new WidgetSettings { X = Left, Y = Top, Size = ClientSize.Width, OnTop = TopMost, LockDb = lockDb, CapOnly = capOnly })); }
+            try { File.WriteAllText(settingsPath, new JavaScriptSerializer().Serialize(new WidgetSettings { X = Left, Y = Top, Size = ClientSize.Width, OnTop = TopMost, LockDb = lockDb, CapOnly = capOnly, HideDb = hideDbBadge })); }
             catch { }
         }
         private bool IsStartupEnabled()
@@ -371,7 +505,7 @@ namespace AirPodsSwitch
             path.CloseFigure(); return path;
         }
 
-        internal static Bitmap RenderBitmap(int dimension, bool connected, bool muted, bool failed, bool busy, bool hovered, int phase)
+        internal static Bitmap RenderBitmap(int dimension, bool connected, bool muted, bool failed, bool busy, bool hovered, int phase, string badge = null, bool badgeLocked = false)
         {
             // 視窗被最小化（Win+M 等）時大小是 0×0，new Bitmap(0,0) 會丟「參數無效」。
             if (dimension < 1) dimension = 1;
@@ -379,7 +513,7 @@ namespace AirPodsSwitch
             using (Graphics graphics = Graphics.FromImage(bmp))
             {
                 graphics.Clear(Color.Transparent);
-                DrawIcon(graphics, new Size(dimension, dimension), Color.FromArgb(28, 32, 41), hovered, failed, connected, muted, busy, phase);
+                DrawIcon(graphics, new Size(dimension, dimension), Color.FromArgb(28, 32, 41), hovered, failed, connected, muted, busy, phase, badge, badgeLocked);
             }
             return bmp;
         }
@@ -394,7 +528,8 @@ namespace AirPodsSwitch
         }
         private void RenderLayeredCore()
         {
-            using (Bitmap bitmap = RenderBitmap(ClientSize.Width, connected, muted, failed, busy || waitingLate, hovered, phase))
+            string badge = !hideDbBadge && earDb.HasValue && connected && !muted ? earDb.Value.ToString("0") : null;
+            using (Bitmap bitmap = RenderBitmap(ClientSize.Width, connected, muted, failed, busy || waitingLate, hovered, phase, badge, lockDb > 0))
             {
                 IntPtr screenDc = GetDC(IntPtr.Zero);
                 IntPtr memDc = CreateCompatibleDC(screenDc);
@@ -419,7 +554,7 @@ namespace AirPodsSwitch
             }
         }
 
-        internal static void DrawIcon(Graphics graphics, Size dimensions, Color backgroundColor, bool hovered, bool failed, bool connected, bool muted, bool busy, int phase)
+        internal static void DrawIcon(Graphics graphics, Size dimensions, Color backgroundColor, bool hovered, bool failed, bool connected, bool muted, bool busy, int phase, string badge = null, bool badgeLocked = false)
         {
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
             graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
@@ -457,6 +592,8 @@ namespace AirPodsSwitch
                 graphics.DrawPath(edge, background);
             }
 
+            bool showBadge = !string.IsNullOrEmpty(badge) && connected && !failed && !busy;
+            if (showBadge) graphics.TranslateTransform(0, -4.5f);
             using (Pen band = new Pen(Color.FromArgb(238, 243, 255), 2.8f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 graphics.DrawArc(band, 12.5f, 10, 23, 25, 180, 180);
             using (SolidBrush white = new SolidBrush(Color.FromArgb(238, 243, 255)))
@@ -466,11 +603,31 @@ namespace AirPodsSwitch
                 graphics.FillPath(white, left);
                 graphics.FillPath(white, right);
             }
+            if (showBadge) graphics.TranslateTransform(0, 4.5f);
 
             if (busy)
             {
                 using (Pen spinner = new Pen(Color.FromArgb(112, 163, 255), 2.2f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                     graphics.DrawArc(spinner, 5.2f, 5.2f, 37.6f, 37.6f, phase, 105);
+            }
+            else if (!string.IsNullOrEmpty(badge) && connected && !failed)
+            {
+                // 2026-12-13：耳朵聽到約幾分貝，直接畫在圖示下方的小膠囊裡（取代綠點：有數字就代表已連線）。
+                // 框線：固定分貝時藍色，其他綠色；85 dB 以上數字變橘色提醒太大聲。
+                int value; int.TryParse(badge, out value);
+                RectangleF pill = new RectangleF(8.5f, 31.5f, 31f, 14.5f);
+                using (GraphicsPath path = Rounded(pill, 7.2f))
+                using (SolidBrush fill = new SolidBrush(Color.FromArgb(240, 18, 22, 30)))
+                using (Pen edge = new Pen(badgeLocked ? InfoColor : OkColor, 1.3f))
+                {
+                    graphics.FillPath(fill, path);
+                    graphics.DrawPath(edge, path);
+                }
+                graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                using (Font font = new Font("Segoe UI", 12.5f, FontStyle.Bold, GraphicsUnit.Pixel))
+                using (SolidBrush ink = new SolidBrush(value >= 85 ? MuteColor : Color.FromArgb(240, 245, 255)))
+                using (StringFormat center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    graphics.DrawString(badge, font, ink, new RectangleF(pill.X, pill.Y + 0.6f, pill.Width, pill.Height), center);
             }
             else
             {
@@ -538,6 +695,8 @@ namespace AirPodsSwitch
         private void BuildLockMenu()
         {
             lockItem.DropDownItems.Clear();
+            lockItem.DropDownItems.Add(new ToolStripMenuItem(earDb.HasValue ? "現在耳朵聽到約 " + earDb.Value.ToString("0") + " dB" : "現在沒在播放，量不到分貝") { Enabled = false });
+            lockItem.DropDownItems.Add(new ToolStripSeparator());
             ToolStripMenuItem off = new ToolStripMenuItem("關閉") { Checked = lockDb == 0 };
             off.Click += (s, e) => SetLock(0);
             lockItem.DropDownItems.Add(off);
@@ -548,7 +707,7 @@ namespace AirPodsSwitch
             foreach (int db in new[] { 60, 65, 70, 75, 80 })
             {
                 int target = db;
-                ToolStripMenuItem item = new ToolStripMenuItem(db + " dB" + (db == 70 ? "（一般聆聽）" : db == 80 ? "（偏大聲）" : "")) { Checked = lockDb == db };
+                ToolStripMenuItem item = new ToolStripMenuItem(db + " dB" + (db == 60 ? "　安靜" : db == 70 ? "　一般聆聽" : db == 80 ? "　偏大聲" : "")) { Checked = lockDb == db };
                 item.Click += (s, e) => SetLock(target);
                 lockItem.DropDownItems.Add(item);
             }
@@ -556,7 +715,8 @@ namespace AirPodsSwitch
                 lockItem.DropDownItems.Add(new ToolStripMenuItem(lockDb + " dB（目前）") { Checked = true });
             lockItem.DropDownItems.Add(new ToolStripSeparator());
             lockItem.DropDownItems.Add(capOnlyItem);
-            lockItem.Text = lockDb > 0 ? "固定分貝：" + lockDb + " dB" : "固定分貝：關閉";
+            lockItem.DropDownItems.Add(showDbItem);
+            lockItem.Text = lockDb > 0 ? "固定分貝　" + lockDb + " dB" : "固定分貝　關閉";
         }
 
         private void SetLock(int db)
@@ -603,7 +763,7 @@ namespace AirPodsSwitch
                     }
                 }
             }
-            if ((before == null) != (earDb == null) || (before.HasValue && earDb.HasValue && Math.Round(before.Value) != Math.Round(earDb.Value))) UpdateTip();
+            if ((before == null) != (earDb == null) || (before.HasValue && earDb.HasValue && Math.Round(before.Value) != Math.Round(earDb.Value))) { UpdateTip(); RenderLayered(); }
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)

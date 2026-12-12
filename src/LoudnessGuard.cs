@@ -92,7 +92,8 @@ namespace AirPodsSwitch
         {
             if (capOnly && desired > current) return current;
             double diff = desired - current;
-            if (Math.Abs(diff) < 0.01) return current;
+            // 藍牙音量只有 127 格（每格約 0.8%），差太少就不動，否則會在兩格之間來回一直改（實測 36%↔37%）。
+            if (Math.Abs(diff) < 0.02) return current;
             double step = diff < 0 ? Math.Max(diff, -0.04) : Math.Min(diff, 0.015);
             return Math.Max(0.02, Math.Min(1.0, current + step));
         }
