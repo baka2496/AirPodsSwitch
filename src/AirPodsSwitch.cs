@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -228,6 +228,41 @@ namespace AirPodsSwitch
                 Program.Log("VOLUME WHEEL " + error.Message);
                 return null;
             }
+        }
+
+        // 分貝鎖定用：讀目前耳機音量（0～1）與耳機是不是預設播放裝置。沒連上回傳 null。
+        internal static float? ReadVolumeFraction(out bool isDefault, out string endpointId)
+        {
+            isDefault = false; endpointId = null;
+            try
+            {
+                using (Audio audio = new Audio())
+                {
+                    Endpoint endpoint = Current(audio);
+                    if (endpoint == null || endpoint.State != 1 || !endpoint.VolumePercent.HasValue) return null;
+                    isDefault = IsDefault(audio, endpoint);
+                    endpointId = endpoint.Id;
+                    return endpoint.VolumePercent.Value / 100f;
+                }
+            }
+            catch { return null; }
+        }
+
+        // 分貝鎖定用：直接把耳機音量設成 scalar（0～1），並記成「上次音量」。
+        internal static bool SetVolumeFraction(float scalar)
+        {
+            try
+            {
+                using (Audio audio = new Audio())
+                {
+                    Endpoint endpoint = Current(audio);
+                    if (endpoint == null || endpoint.State != 1) return false;
+                    SetVolume(audio, endpoint, scalar);
+                    RememberVolumeScalar(scalar);
+                    return true;
+                }
+            }
+            catch (Exception error) { Program.Log("LOUDNESS set volume " + error.Message); return false; }
         }
 
         private static bool IsDefault(Audio audio, Endpoint endpoint)
@@ -560,6 +595,40 @@ namespace AirPodsSwitch
             };
             Action<bool, string> assert = (ok, msg) => { if (!ok) throw new Exception(msg); };
 
+            test("LoudnessModel", () =>
+            {
+                LoudnessCalibration c = LoudnessModel.Default();
+                assert(LoudnessModel.IsValid(c), "default calibration must be valid");
+                // 校正點本身要原封不動換算回 iPhone 量到的值（60/71/79/89 dB @ −20 dBFS）。
+                assert(Math.Abs(LoudnessModel.EstimateDb(c, 0.5, -20) - 71) < 0.01, "50% pink noise must read 71 dB");
+                assert(Math.Abs(LoudnessModel.EstimateDb(c, 1.0, -20) - 89) < 0.01, "100% pink noise must read 89 dB");
+                assert(Math.Abs(LoudnessModel.EstimateDb(c, 0.625, -20) - 75) < 0.01, "midpoint interpolates");
+                assert(Math.Abs(LoudnessModel.EstimateDb(c, 0.5, -30) - 61) < 0.01, "10 dB quieter content = 10 dB lower");
+                // 反算：要 71 dB、內容 −20 dBFS → 50%；要 61 dB、內容 −10 dBFS → 25%。
+                assert(Math.Abs(LoudnessModel.FractionForTarget(c, 71, -20) - 0.5) < 0.001, "inverse at 71 dB");
+                assert(Math.Abs(LoudnessModel.FractionForTarget(c, 60, -20) - 0.25) < 0.001, "inverse at 60 dB");
+                assert(LoudnessModel.FractionForTarget(c, 200, -20) == 1.0 && LoudnessModel.FractionForTarget(c, 0, -20) == 0.02, "inverse clamps");
+                // 固定分貝：調小快（最多 4%）、調大慢（最多 1.5%）、只限上限時不調大。
+                assert(Math.Abs(LoudnessModel.NextFraction(0.8, 0.5, false) - 0.76) < 1e-9, "down step 4%");
+                assert(Math.Abs(LoudnessModel.NextFraction(0.5, 0.8, false) - 0.515) < 1e-9, "up step 1.5%");
+                assert(LoudnessModel.NextFraction(0.5, 0.8, true) == 0.5, "cap-only never raises");
+                assert(LoudnessModel.NextFraction(0.5, 0.505, false) == 0.5, "ignore tiny changes");
+                assert(!LoudnessModel.IsValid(new LoudnessCalibration { Fractions = new[] { 0.5, 0.25 }, Db = new[] { 60.0, 70.0 } }), "unsorted table rejected");
+            });
+
+            test("LoopbackMeanSquare", () =>
+            {
+                float[] samples = new float[] { 0.1f, -0.1f, 0.1f, -0.1f };
+                IntPtr p = Marshal.AllocHGlobal(16);
+                try
+                {
+                    Marshal.Copy(samples, 0, p, 4);
+                    double ms = LoopbackMeter.MeanSquare(p, 4, true, 32);
+                    assert(Math.Abs(10 * Math.Log10(ms) - (-20)) < 0.01, "0.1 RMS must be -20 dBFS");
+                }
+                finally { Marshal.FreeHGlobal(p); }
+            });
+
             test("HandsFreeRepair", () =>
             {
                 Func<string, uint, Endpoint> ep = (n, s) => new Endpoint { Id = n, Name = n, State = s, Target = true };
@@ -657,6 +726,26 @@ namespace AirPodsSwitch
         private static int Main(string[] args)
         {
             if (args.Contains("--self-test")) return SelfTestRunner.Run();
+            if (args.Contains("--loudness-probe"))
+            {
+                // 測試用：量 8 秒，每秒寫一行「內容大小、音量、換算分貝」到 loudness-probe.txt。
+                List<string> lines = new List<string>();
+                using (LoopbackMeter meter = new LoopbackMeter())
+                {
+                    meter.Start();
+                    for (int i = 1; i <= 8; i++)
+                    {
+                        Thread.Sleep(1000);
+                        bool isDefault; string id;
+                        float? f = SwitchOperations.ReadVolumeFraction(out isDefault, out id);
+                        double? c = meter.CurrentDbfs();
+                        string est = f.HasValue && c.HasValue ? LoudnessModel.EstimateDb(LoudnessModel.Current, f.Value, c.Value).ToString("0.0") : "-";
+                        lines.Add(i + "s content=" + (c.HasValue ? c.Value.ToString("0.00") : "silent") + " dBFS vol=" + (f.HasValue ? (f.Value * 100).ToString("0.0") + "%" : "-") + " default=" + isDefault + " meterDevice=" + (meter.DeviceId == id) + " ear~" + est + " dB err=" + meter.LastError);
+                    }
+                }
+                File.WriteAllLines(Path.Combine(SwitchOperations.Root, "loudness-probe.txt"), lines.ToArray());
+                return 0;
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             // 錯誤不再跳「Microsoft .NET Framework 未處理的例外狀況」視窗，改成把完整錯誤寫進 activity.log，程式繼續執行。

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -18,6 +18,8 @@ namespace AirPodsSwitch
         public int Y { get; set; }
         public int Size { get; set; }
         public bool OnTop { get; set; }
+        public int LockDb { get; set; }      // 固定分貝目標，0 = 關閉
+        public bool CapOnly { get; set; }    // 只壓太大聲，不自動調大
     }
 
     internal sealed class StatusBubble : Form
@@ -126,6 +128,16 @@ namespace AirPodsSwitch
         private bool batteryChecking;
         private List<string> batteryKeywords = new List<string>();
         private int phase;
+        // 分貝顯示與固定
+        private readonly LoopbackMeter meter = new LoopbackMeter();
+        private readonly System.Windows.Forms.Timer loudTimer = new System.Windows.Forms.Timer { Interval = 500 };
+        private readonly ToolStripMenuItem lockItem = new ToolStripMenuItem("固定分貝");
+        private readonly ToolStripMenuItem capOnlyItem = new ToolStripMenuItem("只壓太大聲（不自動調大）") { CheckOnClick = true };
+        private int lockDb;
+        private bool capOnly;
+        private double? earDb;
+        private double? lastContentDbfs;
+        private DateTime nextLoudLog = DateTime.MinValue;
         private Point mouseOrigin;
         private Point locationOrigin;
 
@@ -198,8 +210,13 @@ namespace AirPodsSwitch
                     if (startupItem.Checked) key.SetValue("AirPodsOneClick", "\"" + System.Reflection.Assembly.GetExecutingAssembly().Location + "\"");
                     else key.DeleteValue("AirPodsOneClick", false);
             };
+            lockDb = settings.LockDb >= 45 && settings.LockDb <= 95 ? settings.LockDb : 0;
+            capOnly = settings.CapOnly;
+            capOnlyItem.Checked = capOnly;
+            capOnlyItem.CheckedChanged += (sender, e) => { capOnly = capOnlyItem.Checked; SaveSettings(); UpdateTip(); };
+            BuildLockMenu();
             menu.Items.AddRange(new ToolStripItem[] {
-                connectItem, disconnectItem, new ToolStripSeparator(),
+                connectItem, disconnectItem, new ToolStripSeparator(), lockItem, new ToolStripSeparator(),
                 new ToolStripMenuItem("選擇耳機…", null, (sender, e) => { if (!busy && HeadphoneSetup.Configure()) { failed = false; batteryKeywords.Clear(); RefreshStatus(); } }),
                 sizesItem, onTopItem, startupItem,
                 new ToolStripSeparator(), new ToolStripMenuItem("隱藏浮動圖示", null, (sender, e) => Hide()),
@@ -236,6 +253,9 @@ namespace AirPodsSwitch
                 RenderLayered();
                 RefreshStatus();
                 refresh.Start();
+                meter.Start();
+                loudTimer.Tick += (s2, e2) => LoudnessTick();
+                loudTimer.Start();
                 if (hidden) BeginInvoke((Action)delegate { Hide(); });
             };
             VisibleChanged += (sender, e) => { if (Visible && IsHandleCreated) RenderLayered(); };
@@ -255,6 +275,7 @@ namespace AirPodsSwitch
                 SaveSettings();
                 if (registeredConnect) UnregisterHotKey(Handle, 1);
                 if (registeredDisconnect) UnregisterHotKey(Handle, 2);
+                loudTimer.Dispose(); meter.Dispose();
                 refresh.Dispose(); animation.Dispose(); clickTimer.Dispose(); tip.Dispose(); showRequest.Dispose(); tray.Dispose(); trayMenu.Dispose(); menu.Dispose(); bubble.Dispose(); if (trayIcon != null) trayIcon.Dispose();
             };
         }
@@ -319,7 +340,7 @@ namespace AirPodsSwitch
         {
             // 被最小化時位置／大小是假的（0×0），存下去下次會跑到螢幕角落，所以不存。
             if (WindowState == FormWindowState.Minimized || ClientSize.Width < 40 || ClientSize.Height < 40) return;
-            try { File.WriteAllText(settingsPath, new JavaScriptSerializer().Serialize(new WidgetSettings { X = Left, Y = Top, Size = ClientSize.Width, OnTop = TopMost })); }
+            try { File.WriteAllText(settingsPath, new JavaScriptSerializer().Serialize(new WidgetSettings { X = Left, Y = Top, Size = ClientSize.Width, OnTop = TopMost, LockDb = lockDb, CapOnly = capOnly })); }
             catch { }
         }
         private bool IsStartupEnabled()
@@ -514,10 +535,88 @@ namespace AirPodsSwitch
                 clickTimer.Start();
             }
         }
+        private void BuildLockMenu()
+        {
+            lockItem.DropDownItems.Clear();
+            ToolStripMenuItem off = new ToolStripMenuItem("關閉") { Checked = lockDb == 0 };
+            off.Click += (s, e) => SetLock(0);
+            lockItem.DropDownItems.Add(off);
+            ToolStripMenuItem now = new ToolStripMenuItem("固定在現在的大小");
+            now.Click += (s, e) => { if (earDb.HasValue) SetLock((int)Math.Round(earDb.Value)); else Notify("固定分貝", "要先播放聲音，才量得到現在幾分貝。", InfoColor, 3000); };
+            lockItem.DropDownItems.Add(now);
+            lockItem.DropDownItems.Add(new ToolStripSeparator());
+            foreach (int db in new[] { 60, 65, 70, 75, 80 })
+            {
+                int target = db;
+                ToolStripMenuItem item = new ToolStripMenuItem(db + " dB" + (db == 70 ? "（一般聆聽）" : db == 80 ? "（偏大聲）" : "")) { Checked = lockDb == db };
+                item.Click += (s, e) => SetLock(target);
+                lockItem.DropDownItems.Add(item);
+            }
+            if (lockDb > 0 && lockDb % 5 != 0)
+                lockItem.DropDownItems.Add(new ToolStripMenuItem(lockDb + " dB（目前）") { Checked = true });
+            lockItem.DropDownItems.Add(new ToolStripSeparator());
+            lockItem.DropDownItems.Add(capOnlyItem);
+            lockItem.Text = lockDb > 0 ? "固定分貝：" + lockDb + " dB" : "固定分貝：關閉";
+        }
+
+        private void SetLock(int db)
+        {
+            lockDb = db;
+            BuildLockMenu();
+            SaveSettings();
+            UpdateTip();
+            Program.Log("LOUDNESS lock " + (db > 0 ? db + " dB" + (capOnly ? " cap-only" : "") : "off"));
+            Notify("固定分貝", db > 0 ? "會把耳朵聽到的大小維持在約 " + db + " dB" + (capOnly ? "（只壓太大聲）" : "") + "。滾輪改成調目標分貝。" : "已關閉，滾輪恢復調音量。", OkColor, 3000);
+        }
+
+        // 每 0.5 秒：算耳朵聽到約幾分貝；有開固定分貝就慢慢調音量往目標靠。
+        private void LoudnessTick()
+        {
+            if (busy || !connected) { if (earDb != null) { earDb = null; UpdateTip(); } return; }
+            bool isDefault; string endpointId;
+            float? fraction = SwitchOperations.ReadVolumeFraction(out isDefault, out endpointId);
+            double? content = meter.CurrentDbfs();
+            lastContentDbfs = content;
+            double? before = earDb;
+            if (!fraction.HasValue || !isDefault || content == null || muted
+                || !string.Equals(meter.DeviceId, endpointId, StringComparison.OrdinalIgnoreCase))
+            {
+                earDb = null;
+            }
+            else
+            {
+                LoudnessCalibration cal = LoudnessModel.Current;
+                earDb = LoudnessModel.EstimateDb(cal, fraction.Value, content.Value);
+                if (lockDb > 0)
+                {
+                    double desired = LoudnessModel.FractionForTarget(cal, lockDb, content.Value);
+                    double next = LoudnessModel.NextFraction(fraction.Value, desired, capOnly);
+                    if (Math.Abs(next - fraction.Value) >= 0.005 && SwitchOperations.SetVolumeFraction((float)next))
+                    {
+                        volume = (float)(next * 100);
+                        earDb = LoudnessModel.EstimateDb(cal, next, content.Value);
+                        if (DateTime.Now >= nextLoudLog)
+                        {
+                            nextLoudLog = DateTime.Now.AddSeconds(10);
+                            Program.Log("LOUDNESS content=" + content.Value.ToString("0.0") + "dBFS vol " + (fraction.Value * 100).ToString("0") + "%->" + (next * 100).ToString("0") + "% ear~" + earDb.Value.ToString("0") + "dB target=" + lockDb);
+                        }
+                    }
+                }
+            }
+            if ((before == null) != (earDb == null) || (before.HasValue && earDb.HasValue && Math.Round(before.Value) != Math.Round(earDb.Value))) UpdateTip();
+        }
+
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
             if (busy || !connected || e.Delta == 0) return;
+            if (lockDb > 0)
+            {
+                lockDb = Math.Max(45, Math.Min(95, lockDb + (e.Delta > 0 ? 1 : -1)));
+                BuildLockMenu(); SaveSettings(); UpdateTip();
+                Notify("固定分貝", "目標約 " + lockDb + " dB" + (earDb.HasValue ? " · 現在約 " + earDb.Value.ToString("0") + " dB" : ""), OkColor, 1500);
+                return;
+            }
             float delta = e.Delta > 0 ? 0.02f : -0.02f;
             bool unmutedNow;
             float? next = SwitchOperations.AdjustVolume(delta, out unmutedNow);
@@ -526,7 +625,7 @@ namespace AirPodsSwitch
             if (unmutedNow) muted = false;
             UpdateTip();
             RenderLayered();
-            string msg = "目前音量 " + volume.ToString("0") + "%" + (unmutedNow ? "（已解除靜音）" : "");
+            string msg = "目前音量 " + volume.ToString("0") + "%" + (earDb.HasValue && lastContentDbfs.HasValue ? " · 約 " + LoudnessModel.EstimateDb(LoudnessModel.Current, volume / 100f, lastContentDbfs.Value).ToString("0") + " dB" : "") + (unmutedNow ? "（已解除靜音）" : "");
             Notify("AirPods 音量", msg, OkColor, 1500);
         }
 
@@ -659,10 +758,12 @@ namespace AirPodsSwitch
             string bat = batteryPercent.HasValue ? " · 電量 " + batteryPercent.Value + "%" : "";
             string state = busy ? "正在切換…（" + actionTimer.Elapsed.TotalSeconds.ToString("0") + " 秒）"
                 : waitingLate ? "等待耳機連上…（最多再 " + Math.Max(0, (lateUntil - DateTime.Now).TotalSeconds).ToString("0") + " 秒）"
-                : connected ? "已連線 · 音量 " + volume.ToString("0") + "%" + (muted ? " · 已靜音" : "") + bat : "電腦端未連線";
+                : connected ? "已連線 · 音量 " + volume.ToString("0") + "%" + (earDb.HasValue ? " · 約 " + earDb.Value.ToString("0") + " dB" : "") + (muted ? " · 已靜音" : "") + bat : "電腦端未連線";
+            string lockText = lockDb > 0 ? "\n固定分貝：" + lockDb + " dB" + (capOnly ? "（只壓太大聲）" : "") + "，滾輪調目標" : "";
             tip.SetToolTip(this,
-                "AirPods｜" + state +
-                "\n左鍵：連回電腦　滾輪：調音量" +
+                "AirPods｜" + state + lockText +
+                (connected && !earDb.HasValue ? "\n（播放聲音時會顯示耳朵聽到約幾分貝）" : "") +
+                "\n左鍵：連回電腦　滾輪：" + (lockDb > 0 ? "調目標分貝" : "調音量") +
                 "\n中鍵／已連線雙擊：中斷連線　拖曳：移動" +
                 "\n右鍵：選單　Ctrl+Alt+A 連回｜Ctrl+Alt+D 中斷");
             string trayText = "AirPods｜" + state;
