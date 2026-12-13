@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
@@ -28,8 +28,11 @@ namespace AirPodsSwitch
                 foreach (string line in File.ReadAllLines(path))
                     if (line.Trim().Length > 0 && !line.TrimStart().StartsWith("#")) names.Add(line.Trim());
         }
+        // 掃描次數（自我檢查用：分貝量測不可以靠一直掃描裝置，會讓藍牙耳機斷音）。
+        internal static int SnapshotCount;
         internal List<Endpoint> Snapshot(HashSet<string> targets)
         {
+            System.Threading.Interlocked.Increment(ref SnapshotCount);
             IMMDeviceCollection collection;
             Marshal.ThrowExceptionForHR(Enumerator.EnumAudioEndpoints(0, 15, out collection));
             try

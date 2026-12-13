@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -228,6 +228,41 @@ namespace AirPodsSwitch
                 Program.Log("VOLUME WHEEL " + error.Message);
                 return null;
             }
+        }
+
+        // 分貝鎖定用：讀目前耳機音量（0～1）與耳機是不是預設播放裝置。沒連上回傳 null。
+        internal static float? ReadVolumeFraction(out bool isDefault, out string endpointId)
+        {
+            isDefault = false; endpointId = null;
+            try
+            {
+                using (Audio audio = new Audio())
+                {
+                    Endpoint endpoint = Current(audio);
+                    if (endpoint == null || endpoint.State != 1 || !endpoint.VolumePercent.HasValue) return null;
+                    isDefault = IsDefault(audio, endpoint);
+                    endpointId = endpoint.Id;
+                    return endpoint.VolumePercent.Value / 100f;
+                }
+            }
+            catch { return null; }
+        }
+
+        // 分貝鎖定用：直接把耳機音量設成 scalar（0～1），並記成「上次音量」。
+        internal static bool SetVolumeFraction(float scalar)
+        {
+            try
+            {
+                using (Audio audio = new Audio())
+                {
+                    Endpoint endpoint = Current(audio);
+                    if (endpoint == null || endpoint.State != 1) return false;
+                    SetVolume(audio, endpoint, scalar);
+                    RememberVolumeScalar(scalar);
+                    return true;
+                }
+            }
+            catch (Exception error) { Program.Log("LOUDNESS set volume " + error.Message); return false; }
         }
 
         private static bool IsDefault(Audio audio, Endpoint endpoint)
@@ -560,6 +595,103 @@ namespace AirPodsSwitch
             };
             Action<bool, string> assert = (ok, msg) => { if (!ok) throw new Exception(msg); };
 
+            test("LoudnessModel", () =>
+            {
+                LoudnessCalibration c = LoudnessModel.Default();
+                assert(LoudnessModel.IsValid(c), "default calibration must be valid");
+                // 校正點本身要原封不動換算回 iPhone 量到的值（60/71/79/89 dB @ −20 dBFS）。
+                assert(Math.Abs(LoudnessModel.EstimateDb(c, 0.5, -20) - 71) < 0.01, "50% pink noise must read 71 dB");
+                assert(Math.Abs(LoudnessModel.EstimateDb(c, 1.0, -20) - 89) < 0.01, "100% pink noise must read 89 dB");
+                assert(Math.Abs(LoudnessModel.EstimateDb(c, 0.625, -20) - 75) < 0.01, "midpoint interpolates");
+                assert(Math.Abs(LoudnessModel.EstimateDb(c, 0.5, -30) - 61) < 0.01, "10 dB quieter content = 10 dB lower");
+                // 反算：要 71 dB、內容 −20 dBFS → 50%；要 61 dB、內容 −10 dBFS → 25%。
+                assert(Math.Abs(LoudnessModel.FractionForTarget(c, 71, -20) - 0.5) < 0.001, "inverse at 71 dB");
+                assert(Math.Abs(LoudnessModel.FractionForTarget(c, 60, -20) - 0.25) < 0.001, "inverse at 60 dB");
+                assert(LoudnessModel.FractionForTarget(c, 200, -20) == 1.0 && LoudnessModel.FractionForTarget(c, 0, -20) == 0.02, "inverse clamps");
+                // 固定分貝：調小快（最多 4%）、調大慢（最多 1.5%）、只限上限時不調大。
+                assert(Math.Abs(LoudnessModel.NextFraction(0.8, 0.5, false) - 0.76) < 1e-9, "down step 4%");
+                assert(Math.Abs(LoudnessModel.NextFraction(0.5, 0.8, false) - 0.515) < 1e-9, "up step 1.5%");
+                assert(LoudnessModel.NextFraction(0.5, 0.8, true) == 0.5, "cap-only never raises");
+                assert(LoudnessModel.NextFraction(0.5, 0.505, false) == 0.5, "ignore tiny changes");
+                assert(LoudnessModel.NextFraction(0.354, 0.366, false) == 0.354, "within ~2 Bluetooth steps: hold, no 36%<->37% flapping");
+                assert(!LoudnessModel.IsValid(new LoudnessCalibration { Fractions = new[] { 0.5, 0.25 }, Db = new[] { 60.0, 70.0 } }), "unsorted table rejected");
+            });
+
+            test("MeterNoDeviceScan", () =>
+            {
+                // 使用者回報過「音樂斷斷續續」：原因是每 0.5 秒掃描全部音訊裝置。量測時音量要直接從裝置讀，不能掃描。
+                LoopbackMeter m = new LoopbackMeter();
+                int before = Audio.SnapshotCount;
+                m.Start();
+                for (int i = 0; i < 30 && m.Volume < 0; i++) Thread.Sleep(100);
+                Thread.Sleep(1200);
+                float v = m.Volume;
+                m.Paused = true;
+                Thread.Sleep(600);
+                bool released = m.DeviceId == null;
+                m.Dispose();
+                assert(Audio.SnapshotCount == before, "meter must not scan devices (scans=" + (Audio.SnapshotCount - before) + ")");
+                assert(v >= 0 && v <= 1, "meter reads the device volume directly (got " + v + ")");
+                assert(released, "paused meter releases the device");
+            });
+
+            test("MenuTextCentered", () =>
+            {
+                // 使用者抱怨過「字都偏上」：選單文字補正後，墨跡中心要在框的正中間（誤差 1 像素內）。
+                // 實際畫一個深色選單，量反白那一列裡字的墨跡中心。
+                using (ContextMenuStrip strip = new ContextMenuStrip())
+                {
+                    strip.Items.Add(new ToolStripMenuItem("固定分貝　關閉"));
+                    strip.Items.Add(new ToolStripMenuItem("連回電腦") { ShortcutKeyDisplayString = "Ctrl+Alt+A" });
+                    DarkMenuRenderer.Apply(strip);
+                    strip.CreateControl();
+                    strip.PerformLayout();
+                    using (Bitmap bmp = new Bitmap(strip.Width, strip.Height))
+                    {
+                        strip.DrawToBitmap(bmp, new Rectangle(0, 0, strip.Width, strip.Height));
+                        foreach (ToolStripItem item in strip.Items)
+                        {
+                            Rectangle b = item.Bounds;
+                            int top = -1, bottom = -1;
+                            assert(b.Height > 0 && b.Bottom <= bmp.Height, "menu laid out (item " + b + ", menu " + bmp.Size + ")");
+                            for (int y = b.Top; y < b.Bottom; y++)
+                                for (int x = b.Left + 30; x < Math.Min(b.Right, bmp.Width) - 4; x++)
+                                    if (bmp.GetPixel(x, y).R > 150) { if (top < 0) top = y; bottom = y; break; }
+                            assert(top >= 0, "menu text drawn for " + item.Text);
+                            double off = (top + bottom + 1) / 2.0 - (b.Top + b.Bottom) / 2.0;
+                            assert(Math.Abs(off) <= 1.5, "menu text off-center by " + off.ToString("0.0") + "px in '" + item.Text + "' (item " + b.Top + "-" + b.Bottom + ", ink " + top + "-" + bottom + ")");
+                        }
+                    }
+                }
+            });
+
+            test("DbBadgeRendering", () =>
+            {
+                // 圖示上的分貝數字：有數字時要畫出來（和沒數字的圖不同），40px 也不能出錯。
+                using (Bitmap plain = CompactSwitchWindow.RenderBitmap(40, true, false, false, false, false, 0))
+                using (Bitmap withDb = CompactSwitchWindow.RenderBitmap(40, true, false, false, false, false, 0, "68", false))
+                using (Bitmap locked = CompactSwitchWindow.RenderBitmap(40, true, false, false, false, false, 0, "70", true))
+                {
+                    int diff = 0;
+                    for (int y = 26; y < 40; y++) for (int x = 6; x < 34; x++) if (plain.GetPixel(x, y) != withDb.GetPixel(x, y)) diff++;
+                    assert(diff > 40, "badge must change the bottom of the icon (diff=" + diff + ")");
+                    assert(locked.Width == 40, "locked badge renders");
+                }
+                using (Bitmap muted = CompactSwitchWindow.RenderBitmap(40, true, true, false, false, false, 0, null, false))
+                    assert(muted.Width == 40, "no badge when muted");
+            });
+
+            test("PeakMeterNoLoopback", () =>
+            {
+                // 2026-12-13：在藍牙 A2DP 耳機上掛 WASAPI Loopback 錄音串流會造成音樂斷斷續續，
+                // 必須使用 Windows 原生唯讀峰值表 IAudioMeterInformation，不可再開 Loopback 串流。
+                assert(!LoopbackMeter.UsesLoopbackCapture, "must not use WASAPI loopback capture on Bluetooth");
+                assert(LoopbackMeter.PeakToRmsMeanSquare(0f) == 0, "silence peak must be 0");
+                double ms = LoopbackMeter.PeakToRmsMeanSquare(0.1f);
+                double expectedDb = -20.0 - LoopbackMeter.PeakToRmsOffsetDb;
+                assert(Math.Abs(10 * Math.Log10(ms) - expectedDb) < 0.01, "0.1 peak must map to " + expectedDb + " dBFS");
+            });
+
             test("HandsFreeRepair", () =>
             {
                 Func<string, uint, Endpoint> ep = (n, s) => new Endpoint { Id = n, Name = n, State = s, Target = true };
@@ -657,6 +789,26 @@ namespace AirPodsSwitch
         private static int Main(string[] args)
         {
             if (args.Contains("--self-test")) return SelfTestRunner.Run();
+            if (args.Contains("--loudness-probe"))
+            {
+                // 測試用：量 8 秒，每秒寫一行「內容大小、音量、換算分貝」到 loudness-probe.txt。
+                List<string> lines = new List<string>();
+                using (LoopbackMeter meter = new LoopbackMeter())
+                {
+                    meter.Start();
+                    for (int i = 1; i <= 8; i++)
+                    {
+                        Thread.Sleep(1000);
+                        bool isDefault; string id;
+                        float? f = SwitchOperations.ReadVolumeFraction(out isDefault, out id);
+                        double? c = meter.CurrentDbfs();
+                        string est = f.HasValue && c.HasValue ? LoudnessModel.EstimateDb(LoudnessModel.Current, f.Value, c.Value).ToString("0.0") : "-";
+                        lines.Add(i + "s content=" + (c.HasValue ? c.Value.ToString("0.00") : "silent") + " dBFS vol=" + (f.HasValue ? (f.Value * 100).ToString("0.0") + "%" : "-") + " default=" + isDefault + " meterDevice=" + (meter.DeviceId == id) + " ear~" + est + " dB err=" + meter.LastError);
+                    }
+                }
+                File.WriteAllLines(Path.Combine(SwitchOperations.Root, "loudness-probe.txt"), lines.ToArray());
+                return 0;
+            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             // 錯誤不再跳「Microsoft .NET Framework 未處理的例外狀況」視窗，改成把完整錯誤寫進 activity.log，程式繼續執行。
