@@ -99,39 +99,43 @@ namespace AirPodsSwitch
         }
     }
 
-    // 量電腦正在播放的聲音（WASAPI loopback），算出最近 3 秒的平均大小（dBFS）。
-    // AirPods 用藍牙絕對音量時，Windows 不在電腦端縮小聲音，所以量到的就是「內容本身」的大小。
+    // 2026-12-13 改用 Windows 原生音量峰值表（IAudioMeterInformation）取代 WASAPI Loopback：
+    // 在 Windows 藍牙 A2DP 耳機上掛 WASAPI Loopback 錄音串流會干擾藍牙音訊排程、造成音樂斷斷續續。
+    // IAudioMeterInformation 是 Windows 音量混音程式內建的唯讀介面，不開啟 IAudioClient、不碰藍牙音訊串流，零干擾。
     internal sealed class LoopbackMeter : IDisposable
     {
+        internal const bool UsesLoopbackCapture = false;
+        internal const double PeakToRmsOffsetDb = 6.5;
+        private static readonly double PeakToRmsLinear = Math.Pow(10.0, -PeakToRmsOffsetDb / 20.0);
         private const int WindowMs = 3000;
         private readonly object gate = new object();
-        private readonly Queue<KeyValuePair<DateTime, double>> chunks = new Queue<KeyValuePair<DateTime, double>>(); // (時間, 能量總和/取樣數)
+        private readonly Queue<KeyValuePair<DateTime, double>> chunks = new Queue<KeyValuePair<DateTime, double>>(); // (時間, 推估 RMS 能量)
         private Thread worker;
         private volatile bool stop;
         internal volatile string DeviceId;
         internal volatile string LastError;
-        // 2026-12-13：音量直接從量測中的這個裝置讀（不再每 0.5 秒掃描全部音訊裝置，那樣藍牙耳機會斷音）。
+        // 音量直接從量測中的這個裝置讀（不掃描全部音訊裝置）。
         internal volatile float Volume = -1f;
         internal volatile bool Muted;
-        // 暫停：不抓聲音、放開裝置（使用者關掉分貝功能時）。
+        // 暫停：放開裝置（使用者關掉分貝功能時）。
         internal volatile bool Paused;
 
         internal void Start()
         {
             if (worker != null) return;
-            worker = new Thread(Run) { IsBackground = true, Name = "LoopbackMeter" };
+            worker = new Thread(Run) { IsBackground = true, Name = "PeakMeter" };
             worker.SetApartmentState(ApartmentState.MTA);
             worker.Start();
         }
 
-        // 最近 3 秒的平均大小；沒在播放（或太小聲）時回傳 null。
+        // 最近 3 秒的平均大小（推估 RMS dBFS）；沒在播放（或太小聲）時回傳 null。
         internal double? CurrentDbfs()
         {
             lock (gate)
             {
                 DateTime cut = DateTime.UtcNow.AddMilliseconds(-WindowMs);
                 while (chunks.Count > 0 && chunks.Peek().Key < cut) chunks.Dequeue();
-                if (chunks.Count < 10) return null;
+                if (chunks.Count < 5) return null;
                 double sum = 0; foreach (var c in chunks) sum += c.Value;
                 double mean = sum / chunks.Count;
                 if (mean <= 1e-9) return null;
@@ -140,9 +144,16 @@ namespace AirPodsSwitch
             }
         }
 
+        internal static double PeakToRmsMeanSquare(float peak)
+        {
+            if (peak <= 1e-6f) return 0;
+            double rms = Math.Min(1.0, peak) * PeakToRmsLinear;
+            return rms * rms;
+        }
+
         private void Push(double meanSquare)
         {
-            lock (gate) { chunks.Enqueue(new KeyValuePair<DateTime, double>(DateTime.UtcNow, meanSquare)); while (chunks.Count > 400) chunks.Dequeue(); }
+            lock (gate) { chunks.Enqueue(new KeyValuePair<DateTime, double>(DateTime.UtcNow, meanSquare)); while (chunks.Count > 120) chunks.Dequeue(); }
         }
 
         private void Run()
@@ -150,41 +161,30 @@ namespace AirPodsSwitch
             while (!stop)
             {
                 if (Paused) { Thread.Sleep(300); continue; }
-                try { CaptureUntilDeviceChanges(); }
+                try { PollUntilDeviceChanges(); }
                 catch (Exception e) { LastError = e.GetType().Name + ": " + e.Message; }
                 for (int i = 0; i < 20 && !stop; i++) Thread.Sleep(100);
             }
         }
 
-        private void CaptureUntilDeviceChanges()
+        private void PollUntilDeviceChanges()
         {
             IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-            IMMDevice dev = null; object clientObj = null, captureObj = null, volumeObj = null; IntPtr fmt = IntPtr.Zero;
+            IMMDevice dev = null; object meterObj = null, volumeObj = null;
             try
             {
                 Marshal.ThrowExceptionForHR(en.GetDefaultAudioEndpoint(0, 1, out dev));
                 string id; Marshal.ThrowExceptionForHR(dev.GetId(out id));
-                Guid iid = typeof(IAudioClientLb).GUID;
-                Marshal.ThrowExceptionForHR(dev.Activate(ref iid, 23, IntPtr.Zero, out clientObj));
-                IAudioClientLb client = (IAudioClientLb)clientObj;
-                Marshal.ThrowExceptionForHR(client.GetMixFormat(out fmt));
-                short tag = Marshal.ReadInt16(fmt, 0);
-                int channels = Marshal.ReadInt16(fmt, 2);
-                int bits = Marshal.ReadInt16(fmt, 14);
-                bool isFloat = tag == 3 || (tag == unchecked((short)0xFFFE) && Marshal.ReadInt32(fmt, 24) == 3);
-                Marshal.ThrowExceptionForHR(client.Initialize(0, 0x00020000, 10000000, 0, fmt, IntPtr.Zero));
-                Guid cid = typeof(IAudioCaptureClientLb).GUID;
-                Marshal.ThrowExceptionForHR(client.GetService(ref cid, out captureObj));
-                IAudioCaptureClientLb cap = (IAudioCaptureClientLb)captureObj;
-                Marshal.ThrowExceptionForHR(client.Start());
+                Guid miid = typeof(IAudioMeterInformationLb).GUID;
+                Marshal.ThrowExceptionForHR(dev.Activate(ref miid, 23, IntPtr.Zero, out meterObj));
+                IAudioMeterInformationLb meter = (IAudioMeterInformationLb)meterObj;
                 Guid viid = typeof(IAudioEndpointVolume).GUID;
                 IAudioEndpointVolume endpointVolume = dev.Activate(ref viid, 23, IntPtr.Zero, out volumeObj) >= 0 ? (IAudioEndpointVolume)volumeObj : null;
                 DateTime nextVolume = DateTime.MinValue;
                 DeviceId = id; LastError = null;
-                DateTime nextCheck = DateTime.UtcNow.AddSeconds(2);
+                DateTime nextCheck = DateTime.UtcNow.AddSeconds(3);
                 while (!stop && !Paused)
                 {
-                    Thread.Sleep(50);
                     if (endpointVolume != null && DateTime.UtcNow >= nextVolume)
                     {
                         nextVolume = DateTime.UtcNow.AddMilliseconds(500);
@@ -192,17 +192,12 @@ namespace AirPodsSwitch
                         if (endpointVolume.GetMasterVolumeLevelScalar(out scalar) >= 0) Volume = scalar;
                         if (endpointVolume.GetMute(out mute) >= 0) Muted = mute;
                     }
-                    int packet;
-                    while (cap.GetNextPacketSize(out packet) >= 0 && packet > 0)
-                    {
-                        IntPtr data; int frames, flags; long pos, qpc;
-                        Marshal.ThrowExceptionForHR(cap.GetBuffer(out data, out frames, out flags, out pos, out qpc));
-                        if (frames > 0) Push((flags & 2) != 0 ? 0 : MeanSquare(data, frames * channels, isFloat, bits));
-                        cap.ReleaseBuffer(frames);
-                    }
+                    float peak;
+                    if (meter.GetPeakValue(out peak) >= 0)
+                        Push(PeakToRmsMeanSquare(peak));
                     if (DateTime.UtcNow >= nextCheck)
                     {
-                        nextCheck = DateTime.UtcNow.AddSeconds(2);
+                        nextCheck = DateTime.UtcNow.AddSeconds(3);
                         IMMDevice now = null;
                         try
                         {
@@ -212,73 +207,29 @@ namespace AirPodsSwitch
                         }
                         finally { if (now != null) Marshal.ReleaseComObject(now); }
                     }
+                    Thread.Sleep(100);
                 }
-                client.Stop();
             }
             finally
             {
                 DeviceId = null; Volume = -1f;
                 lock (gate) chunks.Clear();
                 if (volumeObj != null) Marshal.ReleaseComObject(volumeObj);
-                if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
-                if (captureObj != null) Marshal.ReleaseComObject(captureObj);
-                if (clientObj != null) Marshal.ReleaseComObject(clientObj);
+                if (meterObj != null) Marshal.ReleaseComObject(meterObj);
                 if (dev != null) Marshal.ReleaseComObject(dev);
                 Marshal.ReleaseComObject(en);
             }
         }
 
-        internal static double MeanSquare(IntPtr data, int samples, bool isFloat, int bits)
-        {
-            if (samples <= 0) return 0;
-            double sum = 0;
-            if (isFloat && bits == 32)
-            {
-                float[] buf = new float[samples];
-                Marshal.Copy(data, buf, 0, samples);
-                for (int i = 0; i < samples; i++) sum += buf[i] * buf[i];
-            }
-            else if (bits == 16)
-            {
-                short[] buf = new short[samples];
-                Marshal.Copy(data, buf, 0, samples);
-                for (int i = 0; i < samples; i++) { double v = buf[i] / 32768.0; sum += v * v; }
-            }
-            else if (bits == 32)
-            {
-                int[] buf = new int[samples];
-                Marshal.Copy(data, buf, 0, samples);
-                for (int i = 0; i < samples; i++) { double v = buf[i] / 2147483648.0; sum += v * v; }
-            }
-            // 粉紅雜音校正用的是單一聲道的 RMS；兩聲道相同時平均值一樣，所以直接取全部取樣的平均。
-            return sum / samples;
-        }
-
         public void Dispose() { stop = true; }
     }
 
-    [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    internal interface IAudioClientLb
+    [ComImport, Guid("C02216F6-8C67-4B5B-9D00-D008E73E0064"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IAudioMeterInformationLb
     {
-        [PreserveSig] int Initialize(int shareMode, int streamFlags, long bufferDuration, long periodicity, IntPtr format, IntPtr sessionGuid);
-        [PreserveSig] int GetBufferSize(out uint frames);
-        [PreserveSig] int GetStreamLatency(out long latency);
-        [PreserveSig] int GetCurrentPadding(out uint padding);
-        [PreserveSig] int IsFormatSupported(int shareMode, IntPtr format, out IntPtr closest);
-        [PreserveSig] int GetMixFormat(out IntPtr format);
-        [PreserveSig] int GetDevicePeriod(out long defaultPeriod, out long minimumPeriod);
-        [PreserveSig] int Start();
-        [PreserveSig] int Stop();
-        [PreserveSig] int Reset();
-        [PreserveSig] int SetEventHandle(IntPtr handle);
-        [PreserveSig] int GetService(ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object service);
-    }
-
-    [ComImport, Guid("C8ADBD64-E71E-48a0-A4DE-185C395CD317"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    internal interface IAudioCaptureClientLb
-    {
-        [PreserveSig] int GetBuffer(out IntPtr data, out int frames, out int flags, out long devicePosition, out long qpcPosition);
-        [PreserveSig] int ReleaseBuffer(int frames);
-        [PreserveSig] int GetNextPacketSize(out int frames);
+        [PreserveSig] int GetPeakValue(out float peak);
+        [PreserveSig] int GetMeteringChannelCount(out uint count);
+        [PreserveSig] int GetChannelsPeakValues(uint count, [Out, MarshalAs(UnmanagedType.LPArray)] float[] peaks);
+        [PreserveSig] int QueryHardwareSupport(out uint mask);
     }
 }

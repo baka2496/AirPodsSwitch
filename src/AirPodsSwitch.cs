@@ -681,17 +681,15 @@ namespace AirPodsSwitch
                     assert(muted.Width == 40, "no badge when muted");
             });
 
-            test("LoopbackMeanSquare", () =>
+            test("PeakMeterNoLoopback", () =>
             {
-                float[] samples = new float[] { 0.1f, -0.1f, 0.1f, -0.1f };
-                IntPtr p = Marshal.AllocHGlobal(16);
-                try
-                {
-                    Marshal.Copy(samples, 0, p, 4);
-                    double ms = LoopbackMeter.MeanSquare(p, 4, true, 32);
-                    assert(Math.Abs(10 * Math.Log10(ms) - (-20)) < 0.01, "0.1 RMS must be -20 dBFS");
-                }
-                finally { Marshal.FreeHGlobal(p); }
+                // 2026-12-13：在藍牙 A2DP 耳機上掛 WASAPI Loopback 錄音串流會造成音樂斷斷續續，
+                // 必須使用 Windows 原生唯讀峰值表 IAudioMeterInformation，不可再開 Loopback 串流。
+                assert(!LoopbackMeter.UsesLoopbackCapture, "must not use WASAPI loopback capture on Bluetooth");
+                assert(LoopbackMeter.PeakToRmsMeanSquare(0f) == 0, "silence peak must be 0");
+                double ms = LoopbackMeter.PeakToRmsMeanSquare(0.1f);
+                double expectedDb = -20.0 - LoopbackMeter.PeakToRmsOffsetDb;
+                assert(Math.Abs(10 * Math.Log10(ms) - expectedDb) < 0.01, "0.1 peak must map to " + expectedDb + " dBFS");
             });
 
             test("HandsFreeRepair", () =>

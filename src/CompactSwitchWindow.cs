@@ -249,7 +249,7 @@ namespace AirPodsSwitch
         private const string StartupKey = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
         private readonly string settingsPath = Path.Combine(SwitchOperations.Root, "widget-settings.json");
         private readonly EventWaitHandle showRequest = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\AirPodsSwitch.ShowPanel");
-        private readonly System.Windows.Forms.Timer refresh = new System.Windows.Forms.Timer { Interval = 1500 };
+        private readonly System.Windows.Forms.Timer refresh = new System.Windows.Forms.Timer { Interval = 4000 };
         private readonly System.Windows.Forms.Timer animation = new System.Windows.Forms.Timer { Interval = 60 };
         private readonly System.Windows.Forms.Timer clickTimer = new System.Windows.Forms.Timer { Interval = 260 };
         private readonly ToolTip tip = new ToolTip { InitialDelay = 300, ReshowDelay = 100, AutoPopDelay = 9000 };
@@ -882,6 +882,8 @@ namespace AirPodsSwitch
             else batteryPercent = null;
 
             if (waitingLate) CheckLateConnect();
+            int desiredRefresh = waitingLate ? 1000 : 4000;
+            if (refresh.Interval != desiredRefresh) refresh.Interval = desiredRefresh;
             UpdateTip();
             RenderLayered();
         }
