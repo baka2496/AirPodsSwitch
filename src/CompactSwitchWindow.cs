@@ -117,7 +117,45 @@ namespace AirPodsSwitch
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
             e.TextColor = !e.Item.Enabled ? DarkMenuColors.Dim : ((e.Item as ToolStripMenuItem) != null && ((ToolStripMenuItem)e.Item).Checked ? DarkMenuColors.Accent : DarkMenuColors.Text);
+            // 2026-12-13：正黑體下方預留的空間比上方多，Windows 置中後字看起來偏上。實際量字的墨跡，往下補回來。
+            // 實測：Windows 給的文字框靠上，字比反白色塊中心高約 5 像素。改用整列高度置中，再依字型墨跡微調。
+            Rectangle r = e.TextRectangle;
+            int h = e.Item.Height;
+            e.TextFormat = (e.TextFormat & ~(TextFormatFlags.Top | TextFormatFlags.Bottom)) | TextFormatFlags.VerticalCenter;
+            e.TextRectangle = new Rectangle(r.X, InkOffset(e.TextFont, h, e.TextFormat), r.Width, h);
             base.OnRenderItemText(e);
+        }
+
+        private static readonly Dictionary<string, int> inkOffsets = new Dictionary<string, int>();
+
+        // 把中文字畫在指定高度的框裡，量出墨跡中心離框中心差幾像素（正數 = 要往下移）。
+        internal static int InkOffset(Font font, int height, TextFormatFlags flags)
+        {
+            if (font == null || height < 4) return 0;
+            string key = font.Name + "|" + font.Size + "|" + height + "|" + (int)flags;
+            int cached;
+            if (inkOffsets.TryGetValue(key, out cached)) return cached;
+            int offset = (int)Math.Round(MeasureInkCenterError(font, height, flags, 0));
+            inkOffsets[key] = offset;
+            return offset;
+        }
+
+        internal static double MeasureInkCenterError(Font font, int height, TextFormatFlags flags, int shift)
+        {
+            using (Bitmap bmp = new Bitmap(220, height, PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.White);
+                    TextRenderer.DrawText(g, "連回電腦固定分貝圖示大小", font, new Rectangle(0, shift, 220, height), Color.Black, Color.White, flags | TextFormatFlags.Left);
+                }
+                int top = -1, bottom = -1;
+                for (int y = 0; y < height; y++)
+                    for (int x = 0; x < 220; x++)
+                        if (bmp.GetPixel(x, y).R < 128) { if (top < 0) top = y; bottom = y; break; }
+                if (top < 0) return 0;
+                return height / 2.0 - (top + bottom + 1) / 2.0;
+            }
         }
 
         protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
@@ -261,6 +299,8 @@ namespace AirPodsSwitch
         private bool hideDbBadge;
         private readonly ToolStripMenuItem showDbItem = new ToolStripMenuItem("圖示上顯示分貝") { CheckOnClick = true };
         private double? earDb;
+        private string airpodsEndpointId;
+        private DateTime nextEndpointCheck;
         private double? lastContentDbfs;
         private DateTime nextLoudLog = DateTime.MinValue;
         private Point mouseOrigin;
@@ -732,14 +772,25 @@ namespace AirPodsSwitch
         // 每 0.5 秒：算耳朵聽到約幾分貝；有開固定分貝就慢慢調音量往目標靠。
         private void LoudnessTick()
         {
-            if (busy || !connected) { if (earDb != null) { earDb = null; UpdateTip(); } return; }
-            bool isDefault; string endpointId;
-            float? fraction = SwitchOperations.ReadVolumeFraction(out isDefault, out endpointId);
+            // 分貝功能全關（不顯示也沒固定）：停止量測、放開裝置。
+            meter.Paused = hideDbBadge && lockDb == 0;
+            if (busy || !connected || meter.Paused) { airpodsEndpointId = null; if (earDb != null) { earDb = null; UpdateTip(); RenderLayered(); } return; }
+            // 2026-12-13：原本每 0.5 秒掃描全部音訊裝置，實測造成 AirPods 音樂斷斷續續。
+            // 現在耳機是哪個裝置只每 15 秒確認一次，音量直接從量測中的裝置讀。
+            if (airpodsEndpointId == null || DateTime.Now >= nextEndpointCheck)
+            {
+                nextEndpointCheck = DateTime.Now.AddSeconds(15);
+                bool isDefaultNow; string id;
+                SwitchOperations.ReadVolumeFraction(out isDefaultNow, out id);
+                airpodsEndpointId = id;
+            }
+            float meterVolume = meter.Volume;
+            float? fraction = meterVolume >= 0 ? (float?)meterVolume : null;
             double? content = meter.CurrentDbfs();
             lastContentDbfs = content;
             double? before = earDb;
-            if (!fraction.HasValue || !isDefault || content == null || muted
-                || !string.Equals(meter.DeviceId, endpointId, StringComparison.OrdinalIgnoreCase))
+            if (!fraction.HasValue || content == null || muted || meter.Muted || airpodsEndpointId == null
+                || !string.Equals(meter.DeviceId, airpodsEndpointId, StringComparison.OrdinalIgnoreCase))
             {
                 earDb = null;
             }

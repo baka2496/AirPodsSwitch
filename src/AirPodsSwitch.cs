@@ -617,6 +617,54 @@ namespace AirPodsSwitch
                 assert(!LoudnessModel.IsValid(new LoudnessCalibration { Fractions = new[] { 0.5, 0.25 }, Db = new[] { 60.0, 70.0 } }), "unsorted table rejected");
             });
 
+            test("MeterNoDeviceScan", () =>
+            {
+                // 使用者回報過「音樂斷斷續續」：原因是每 0.5 秒掃描全部音訊裝置。量測時音量要直接從裝置讀，不能掃描。
+                LoopbackMeter m = new LoopbackMeter();
+                int before = Audio.SnapshotCount;
+                m.Start();
+                for (int i = 0; i < 30 && m.Volume < 0; i++) Thread.Sleep(100);
+                Thread.Sleep(1200);
+                float v = m.Volume;
+                m.Paused = true;
+                Thread.Sleep(600);
+                bool released = m.DeviceId == null;
+                m.Dispose();
+                assert(Audio.SnapshotCount == before, "meter must not scan devices (scans=" + (Audio.SnapshotCount - before) + ")");
+                assert(v >= 0 && v <= 1, "meter reads the device volume directly (got " + v + ")");
+                assert(released, "paused meter releases the device");
+            });
+
+            test("MenuTextCentered", () =>
+            {
+                // 使用者抱怨過「字都偏上」：選單文字補正後，墨跡中心要在框的正中間（誤差 1 像素內）。
+                // 實際畫一個深色選單，量反白那一列裡字的墨跡中心。
+                using (ContextMenuStrip strip = new ContextMenuStrip())
+                {
+                    strip.Items.Add(new ToolStripMenuItem("固定分貝　關閉"));
+                    strip.Items.Add(new ToolStripMenuItem("連回電腦") { ShortcutKeyDisplayString = "Ctrl+Alt+A" });
+                    DarkMenuRenderer.Apply(strip);
+                    strip.CreateControl();
+                    strip.PerformLayout();
+                    using (Bitmap bmp = new Bitmap(strip.Width, strip.Height))
+                    {
+                        strip.DrawToBitmap(bmp, new Rectangle(0, 0, strip.Width, strip.Height));
+                        foreach (ToolStripItem item in strip.Items)
+                        {
+                            Rectangle b = item.Bounds;
+                            int top = -1, bottom = -1;
+                            assert(b.Height > 0 && b.Bottom <= bmp.Height, "menu laid out (item " + b + ", menu " + bmp.Size + ")");
+                            for (int y = b.Top; y < b.Bottom; y++)
+                                for (int x = b.Left + 30; x < Math.Min(b.Right, bmp.Width) - 4; x++)
+                                    if (bmp.GetPixel(x, y).R > 150) { if (top < 0) top = y; bottom = y; break; }
+                            assert(top >= 0, "menu text drawn for " + item.Text);
+                            double off = (top + bottom + 1) / 2.0 - (b.Top + b.Bottom) / 2.0;
+                            assert(Math.Abs(off) <= 1.5, "menu text off-center by " + off.ToString("0.0") + "px in '" + item.Text + "' (item " + b.Top + "-" + b.Bottom + ", ink " + top + "-" + bottom + ")");
+                        }
+                    }
+                }
+            });
+
             test("DbBadgeRendering", () =>
             {
                 // 圖示上的分貝數字：有數字時要畫出來（和沒數字的圖不同），40px 也不能出錯。

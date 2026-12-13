@@ -31,7 +31,7 @@ namespace AirPodsSwitch
                 Fractions = new[] { 0.25, 0.5, 0.75, 1.0 },
                 Db = new[] { 60.0, 71.0, 79.0, 89.0 },
                 ReferenceDbfs = -20,
-                Source = "範例：作者的 AirPods 以 iPhone 耳機音量校正（2026-12-13）；換耳機請重新校正"
+                Source = "iPhone 耳機音量，2026-12-13 校正"
             };
         }
 
@@ -110,6 +110,11 @@ namespace AirPodsSwitch
         private volatile bool stop;
         internal volatile string DeviceId;
         internal volatile string LastError;
+        // 2026-12-13：音量直接從量測中的這個裝置讀（不再每 0.5 秒掃描全部音訊裝置，那樣藍牙耳機會斷音）。
+        internal volatile float Volume = -1f;
+        internal volatile bool Muted;
+        // 暫停：不抓聲音、放開裝置（使用者關掉分貝功能時）。
+        internal volatile bool Paused;
 
         internal void Start()
         {
@@ -144,6 +149,7 @@ namespace AirPodsSwitch
         {
             while (!stop)
             {
+                if (Paused) { Thread.Sleep(300); continue; }
                 try { CaptureUntilDeviceChanges(); }
                 catch (Exception e) { LastError = e.GetType().Name + ": " + e.Message; }
                 for (int i = 0; i < 20 && !stop; i++) Thread.Sleep(100);
@@ -153,7 +159,7 @@ namespace AirPodsSwitch
         private void CaptureUntilDeviceChanges()
         {
             IMMDeviceEnumerator en = (IMMDeviceEnumerator)new MMDeviceEnumerator();
-            IMMDevice dev = null; object clientObj = null, captureObj = null; IntPtr fmt = IntPtr.Zero;
+            IMMDevice dev = null; object clientObj = null, captureObj = null, volumeObj = null; IntPtr fmt = IntPtr.Zero;
             try
             {
                 Marshal.ThrowExceptionForHR(en.GetDefaultAudioEndpoint(0, 1, out dev));
@@ -171,11 +177,21 @@ namespace AirPodsSwitch
                 Marshal.ThrowExceptionForHR(client.GetService(ref cid, out captureObj));
                 IAudioCaptureClientLb cap = (IAudioCaptureClientLb)captureObj;
                 Marshal.ThrowExceptionForHR(client.Start());
+                Guid viid = typeof(IAudioEndpointVolume).GUID;
+                IAudioEndpointVolume endpointVolume = dev.Activate(ref viid, 23, IntPtr.Zero, out volumeObj) >= 0 ? (IAudioEndpointVolume)volumeObj : null;
+                DateTime nextVolume = DateTime.MinValue;
                 DeviceId = id; LastError = null;
                 DateTime nextCheck = DateTime.UtcNow.AddSeconds(2);
-                while (!stop)
+                while (!stop && !Paused)
                 {
                     Thread.Sleep(50);
+                    if (endpointVolume != null && DateTime.UtcNow >= nextVolume)
+                    {
+                        nextVolume = DateTime.UtcNow.AddMilliseconds(500);
+                        float scalar; bool mute;
+                        if (endpointVolume.GetMasterVolumeLevelScalar(out scalar) >= 0) Volume = scalar;
+                        if (endpointVolume.GetMute(out mute) >= 0) Muted = mute;
+                    }
                     int packet;
                     while (cap.GetNextPacketSize(out packet) >= 0 && packet > 0)
                     {
@@ -201,8 +217,9 @@ namespace AirPodsSwitch
             }
             finally
             {
-                DeviceId = null;
+                DeviceId = null; Volume = -1f;
                 lock (gate) chunks.Clear();
+                if (volumeObj != null) Marshal.ReleaseComObject(volumeObj);
                 if (fmt != IntPtr.Zero) Marshal.FreeCoTaskMem(fmt);
                 if (captureObj != null) Marshal.ReleaseComObject(captureObj);
                 if (clientObj != null) Marshal.ReleaseComObject(clientObj);
