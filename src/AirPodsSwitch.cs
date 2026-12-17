@@ -421,6 +421,11 @@ namespace AirPodsSwitch
                         // 真正救回聲音的是「先中斷、再連回」（01:21:44→46）。所以已連著時按連回電腦＝重新連一次。
                         if (ShouldResetBeforeConnect(action, connectedBefore))
                         {
+                            // 重連前先記下「沒聲音」的現場，之後才能分辨真正原因、做自動偵測。
+                            string diag = NoSoundDiagnostics.Capture(audio, initial.Id);
+                            bool hfOn = Targets(audio).Any(e => IsHandsFree(e) && e.State == 1);
+                            Program.Log("NOSOUND-DIAG " + diag + " handsfree=" + (hfOn ? "on" : "off") + " vol=" + (initial.VolumePercent.HasValue ? initial.VolumePercent.Value.ToString("0") : "?") + " muted=" + initial.Muted);
+                            timeline.Add("diag@" + timer.ElapsedMilliseconds);
                             long sentOff = timer.ElapsedMilliseconds;
                             int hrOff = NativeBluetoothAudio.Request(audio, initial.Id, false, false);
                             long offDeadline = timer.ElapsedMilliseconds + ResetOffWaitMs;
@@ -650,6 +655,12 @@ namespace AirPodsSwitch
                 assert(!SwitchOperations.ShouldResetBeforeConnect("toggle", true), "toggle while on = disconnect, not reset");
                 assert(!SwitchOperations.ShouldResetBeforeConnect("disconnect", true), "disconnect: no reset");
                 assert(SwitchOperations.ResetOffWaitMs >= 2000 && SwitchOperations.ResetOffWaitMs <= 6000, "reset waits 2-6 s for the off state");
+                // 現場紀錄的判讀：Windows 有在送 → A；有程式但沒送 → B；沒程式 → silent。
+                var none = new NoSoundDiagnostics.SessionInfo[0];
+                var app = new[] { new NoSoundDiagnostics.SessionInfo { Name = "chrome", State = 0 } };
+                assert(NoSoundDiagnostics.Verdict(0.3f, app).StartsWith("A"), "sending = A");
+                assert(NoSoundDiagnostics.Verdict(0f, app).StartsWith("B"), "app but silent = B");
+                assert(NoSoundDiagnostics.Verdict(0f, none).StartsWith("silent"), "nothing playing");
             });
 
             test("MeterNoDeviceScan", () =>
