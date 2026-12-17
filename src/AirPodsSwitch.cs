@@ -285,6 +285,13 @@ namespace AirPodsSwitch
 
         // 有時只連上「聽音樂」那一路（立體聲），「通話（免持）」那一路沒連上，這時 Windows 顯示已連線、
         // 音量正常，但聲音完全送不出去。補連免持那一路後立刻恢復出聲。不需要補連時回傳 null。
+        internal const int ResetOffWaitMs = 4000;
+        // 只有使用者明確按「連回電腦」而且耳機本來就連著時才重連；自動連上、切換（toggle）都不動。
+        internal static bool ShouldResetBeforeConnect(string action, bool connectedBefore)
+        {
+            return action == "connect" && connectedBefore;
+        }
+
         internal static Endpoint PickHandsFreeToConnect(IEnumerable<Endpoint> targets)
         {
             List<Endpoint> list = targets == null ? new List<Endpoint>() : targets.ToList();
@@ -409,6 +416,29 @@ namespace AirPodsSwitch
                         connectedBefore = initial.State == 1;
                         bool connect = action == "connect" || (action == "toggle" && initial.State != 1);
                         timeline.Add("start " + (connectedBefore ? "on" : "off") + " wquiet");
+                        // 2026-12-17：「顯示已連線但沒聲音」時（12-17 01:21、15:22 實例），使用者按連回電腦，
+                        // 舊版只送一次連線要求、0.1 秒就回「已連上」，什麼都沒修好；
+                        // 真正救回聲音的是「先中斷、再連回」（01:21:44→46）。所以已連著時按連回電腦＝重新連一次。
+                        if (ShouldResetBeforeConnect(action, connectedBefore))
+                        {
+                            // 重連前先記下「沒聲音」的現場，之後才能分辨真正原因、做自動偵測。
+                            string diag = NoSoundDiagnostics.Capture(audio, initial.Id);
+                            bool hfOn = Targets(audio).Any(e => IsHandsFree(e) && e.State == 1);
+                            Program.Log("NOSOUND-DIAG " + diag + " handsfree=" + (hfOn ? "on" : "off") + " vol=" + (initial.VolumePercent.HasValue ? initial.VolumePercent.Value.ToString("0") : "?") + " muted=" + initial.Muted);
+                            timeline.Add("diag@" + timer.ElapsedMilliseconds);
+                            long sentOff = timer.ElapsedMilliseconds;
+                            int hrOff = NativeBluetoothAudio.Request(audio, initial.Id, false, false);
+                            long offDeadline = timer.ElapsedMilliseconds + ResetOffWaitMs;
+                            Endpoint off = initial;
+                            while (hrOff >= 0 && timer.ElapsedMilliseconds < offDeadline)
+                            {
+                                Thread.Sleep(PollMs);
+                                off = Current(audio);
+                                if (off == null || off.State != 1) break;
+                            }
+                            timeline.Add("reset-off@" + sentOff + "=" + hrOff.ToString("X8") + (off != null && off.State == 1 ? "(still-on)" : "(off@" + timer.ElapsedMilliseconds + ")"));
+                            Thread.Sleep(300);
+                        }
                         for (int attempt = 1; attempt <= AttemptWindowsMs.Length; attempt++)
                         {
                             attempts = attempt;
@@ -615,6 +645,22 @@ namespace AirPodsSwitch
                 assert(LoudnessModel.NextFraction(0.5, 0.505, false) == 0.5, "ignore tiny changes");
                 assert(LoudnessModel.NextFraction(0.354, 0.366, false) == 0.354, "within ~2 Bluetooth steps: hold, no 36%<->37% flapping");
                 assert(!LoudnessModel.IsValid(new LoudnessCalibration { Fractions = new[] { 0.5, 0.25 }, Db = new[] { 60.0, 70.0 } }), "unsorted table rejected");
+            });
+
+            test("ConnectWhileOnResets", () =>
+            {
+                // 使用者回報「忽然沒聲音」：已連著時按連回電腦，要先中斷再連回（舊版只回「已連上」沒修好）。
+                assert(SwitchOperations.ShouldResetBeforeConnect("connect", true), "connect while on must reset");
+                assert(!SwitchOperations.ShouldResetBeforeConnect("connect", false), "normal connect: no reset");
+                assert(!SwitchOperations.ShouldResetBeforeConnect("toggle", true), "toggle while on = disconnect, not reset");
+                assert(!SwitchOperations.ShouldResetBeforeConnect("disconnect", true), "disconnect: no reset");
+                assert(SwitchOperations.ResetOffWaitMs >= 2000 && SwitchOperations.ResetOffWaitMs <= 6000, "reset waits 2-6 s for the off state");
+                // 現場紀錄的判讀：Windows 有在送 → A；有程式但沒送 → B；沒程式 → silent。
+                var none = new NoSoundDiagnostics.SessionInfo[0];
+                var app = new[] { new NoSoundDiagnostics.SessionInfo { Name = "chrome", State = 0 } };
+                assert(NoSoundDiagnostics.Verdict(0.3f, app).StartsWith("A"), "sending = A");
+                assert(NoSoundDiagnostics.Verdict(0f, app).StartsWith("B"), "app but silent = B");
+                assert(NoSoundDiagnostics.Verdict(0f, none).StartsWith("silent"), "nothing playing");
             });
 
             test("MeterNoDeviceScan", () =>
