@@ -1,15 +1,40 @@
-# AirPodsSwitch
+# AirPodsSwitch（Windows AirPods 一鍵切換與護耳小工具）
 
-在 Windows 上，用小巧的浮動圖示或鍵盤快捷鍵，將 AirPods 連回電腦。
+![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011_x64-0078D6?logo=windows&logoColor=white)
+![C#](https://img.shields.io/badge/C%23-.NET_Framework_4.8-512BD4)
+![License](https://img.shields.io/badge/License-MIT-10B981)
 
-[下載 Windows 版本](https://github.com/baka9881/AirPodsSwitch/releases/latest) · [回報問題](https://github.com/baka9881/AirPodsSwitch/issues)
+> **在 Windows 上用一顆精緻浮動圖示或鍵盤快捷鍵（`Ctrl + Alt + A`），直接把正在連 iPhone 的 AirPods 一鍵搶回電腦，並自動解除靜音、防止音量暴衝與估算耳內分貝。**
+
+[下載 Windows 版本](https://github.com/baka2496/AirPodsSwitch/releases/latest) · [回報問題](https://github.com/baka2496/AirPodsSwitch/issues) · [版本更新紀錄](RELEASE_NOTES.md)
+
+![AirPodsSwitch 功能與保護架構總覽](docs/overview.png)
+
+### 浮動圖示實機預覽（40 / 48 / 64 像素，支援動態狀態色點與音量分貝徽章）
 
 ![40、48、64 像素的浮動圖示](docs/widget-preview.png)
+
+## 這個專案解決什麼痛點？
+
+Windows 切換 AirPods 往往要打開「設定 → 藍牙 → 連線」，連上後還常遇到靜音、音量突然暴衝到 100%，或是系統沒切回耳機輸出。**AirPodsSwitch** 讓你一次搞定：
+
+```mermaid
+flowchart LR
+    ACT["點擊圖示 或 Ctrl+Alt+A"] --> RETRY["漸進節奏重送連線
+前3次 2.5s → 第4–6次 4.0–4.5s"]
+    RETRY -->|"20秒未連上"| BG["背景溫和續等 60 秒
+(圖示藍圈旋轉)"]
+    RETRY -->|"成功連上"| GUARD["全天候音訊守門員
+解除靜音 · 切預設輸出 · 防暴衝 · dB 上限鎖"]
+    BG -->|"連上立即接手"| GUARD
+    BG -->|"逾時仍未連上"| FAIL["顯示紅點與氣泡原因
+(不依賴 Windows 通知)"]
+```
 
 ## 開始使用
 
 1. 先在 Windows 藍牙設定中完成耳機配對。
-2. 從 [Releases](https://github.com/baka9881/AirPodsSwitch/releases/latest) 下載 `AirPodsSwitch-0.2.0-win-x64.zip` 並解壓縮。
+2. 從 [Releases](https://github.com/baka2496/AirPodsSwitch/releases/latest) 下載 `AirPodsSwitch-0.2.0-win-x64.zip` 並解壓縮。
 3. 執行 `AirPodsSwitch.exe`，第一次啟動時選擇自己的耳機。
 4. 點一下浮動圖示，就會要求耳機連回電腦並解除耳機輸出靜音。
 
@@ -31,6 +56,7 @@
 
 - **漸進重送節奏**：前 3 次每 2.5 秒重送搶快，第 4～6 次放寬為 4.0～4.5 秒，避免打斷藍牙交接；若 20 秒內未連上，會在背景續等 60 秒並溫和補送要求。
 - **全天候自動守門員**：就算未按按鈕、直接戴上耳機讓電腦自動連上，也會自動解除靜音、將暴衝音量（與上次習慣音量差超過 10%）調回，並自動切回預設立體聲播放裝置。
+- **耳內分貝估算與上限鎖定（dB Lock）**：浮動圖示可顯示目前預估耳內音量分貝（採用唯讀 `IAudioMeterInformation`，不干擾藍牙音質也不會造成音樂卡頓），並支援設定分貝上限保護聽力；右鍵選單亦升級為深色圓角介面。
 - **視覺與狀態提示**：使用每像素透明無鋸齒圓角圖層。狀態色點：綠點＝已連線、橘點斜線＝已連線但靜音、灰點＝未連線、藍圈＝連線中、紅點＝失敗；若 Windows 有回報藍牙電量，滑鼠懸停時也會一併顯示。
 - **自動重綁與紀錄瘦身**：藍牙重配對導致舊 ID 失效時自動依名稱重新綁定；本機 log 超過 1,000 行自動保留最新紀錄。
 - **內建自動測試**：執行 `AirPodsSwitch.exe --self-test` 可驗證核心邏輯與透明圖層渲染。
@@ -89,4 +115,4 @@ powershell -NoProfile -File .\build.ps1
 
 ## 授權
 
-[MIT License](LICENSE)。Copyright © 2026 baka9881。
+[MIT License](LICENSE)。Copyright © 2026 baka2496。
