@@ -398,6 +398,7 @@ namespace AirPodsSwitch
                 float? volumeFrom = null;
                 bool defaultForced = false;
                 List<string> timeline = new List<string>();
+                BluetoothLinkWatch link = null;
                 try
                 {
                     try { acquired = single.WaitOne(0); } catch (AbandonedMutexException) { acquired = true; }
@@ -416,6 +417,7 @@ namespace AirPodsSwitch
                         connectedBefore = initial.State == 1;
                         bool connect = action == "connect" || (action == "toggle" && initial.State != 1);
                         timeline.Add("start " + (connectedBefore ? "on" : "off") + " wquiet");
+                        if (connect) link = new BluetoothLinkWatch(ExtractBaseKeywords(audio.ConfiguredNames), timer);
                         // 2026-12-17：「顯示已連線但沒聲音」時（12-17 01:21、15:22 實例），使用者按連回電腦，
                         // 舊版只送一次連線要求、0.1 秒就回「已連上」，什麼都沒修好；
                         // 真正救回聲音的是「先中斷、再連回」（01:21:44→46）。所以已連著時按連回電腦＝重新連一次。
@@ -470,6 +472,7 @@ namespace AirPodsSwitch
                                 RememberVolume(endpoint);
                             }
                             timeline.Add("done@" + timer.ElapsedMilliseconds + " polls=" + polls);
+                            if (link != null) timeline.AddRange(link.Events());
                             SwitchResult result = new SwitchResult
                             {
                                 Timeline = string.Join(" ", timeline.ToArray()),
@@ -497,6 +500,7 @@ namespace AirPodsSwitch
                 catch (Exception error)
                 {
                     timeline.Add("fail@" + timer.ElapsedMilliseconds + " polls=" + polls);
+                    if (link != null) timeline.AddRange(link.Events());
                     SwitchResult result = new SwitchResult
                     {
                         Timeline = string.Join(" ", timeline.ToArray()),
@@ -511,7 +515,7 @@ namespace AirPodsSwitch
                     Save(result);
                     return result;
                 }
-                finally { if (acquired) single.ReleaseMutex(); }
+                finally { if (link != null) link.Dispose(); if (acquired) single.ReleaseMutex(); }
             }
         }
 
@@ -645,6 +649,18 @@ namespace AirPodsSwitch
                 assert(LoudnessModel.NextFraction(0.5, 0.505, false) == 0.5, "ignore tiny changes");
                 assert(LoudnessModel.NextFraction(0.354, 0.366, false) == 0.354, "within ~2 Bluetooth steps: hold, no 36%<->37% flapping");
                 assert(!LoudnessModel.IsValid(new LoudnessCalibration { Fractions = new[] { 0.5, 0.25 }, Db = new[] { 60.0, 70.0 } }), "unsorted table rejected");
+            });
+
+            test("BluetoothLinkWatch", () =>
+            {
+                // 讀底層連線狀態：不存在的裝置要回 null，不能誤報；監看會記下第一個狀態。
+                assert(BluetoothLinkWatch.IsLinked(new List<string> { "no-such-device-7f3a" }) == null, "unknown device must be null");
+                using (BluetoothLinkWatch w = new BluetoothLinkWatch(new[] { "no-such-device-7f3a" }, Stopwatch.StartNew()))
+                {
+                    for (int i = 0; i < 30 && w.Events().Length == 0; i++) Thread.Sleep(100);
+                    string[] e = w.Events();
+                    assert(e.Length <= 1 && (e.Length == 0 || e[0].StartsWith("link:unknown")) , "no false link event (" + string.Join(" ", e) + ")");
+                }
             });
 
             test("ConnectWhileOnResets", () =>

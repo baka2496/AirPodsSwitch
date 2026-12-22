@@ -28,7 +28,7 @@ using System.Runtime.Versioning;
 [IO.File]::WriteAllText($taskAssemblyInfo, $taskMetadata, [Text.UTF8Encoding]::new($false))
 $taskSources = @(
     'AppPaths.cs', 'AudioCore.cs', 'NativeBluetoothAudio.cs',
-    'AirPodsSwitch.cs', 'CompactSwitchWindow.cs', 'HeadphoneSetup.cs', 'LoudnessGuard.cs', 'NoSoundDiagnostics.cs'
+    'AirPodsSwitch.cs', 'CompactSwitchWindow.cs', 'HeadphoneSetup.cs', 'LoudnessGuard.cs', 'NoSoundDiagnostics.cs', 'BluetoothLinkWatch.cs'
 ) | ForEach-Object { Join-Path (Join-Path $taskRepoRoot 'src') $_ }
 $taskExe = Join-Path $taskOutput 'AirPodsSwitch.exe'
 & $taskCompiler /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /utf8output `
