@@ -300,11 +300,39 @@ namespace AirPodsSwitch
             return list.FirstOrDefault(e => IsHandsFree(e) && e.State != 4);
         }
 
+        // 測試用：AIRPODS_HF=off 只要求立體聲（舊做法），用來比較連線時間。
+        private static readonly bool HandsFreeTogether = Environment.GetEnvironmentVariable("AIRPODS_HF") != "off";
+
+        // Windows 11 列舉裝置時看不到免持那一路，這裡補進清單。
+        private static List<Endpoint> WithHandsFree(Audio audio, List<Endpoint> targets)
+        {
+            Endpoint stereo = targets.FirstOrDefault(e => !IsHandsFree(e));
+            if (stereo == null || targets.Any(IsHandsFree)) return targets;
+            Endpoint hf = HandsFreeChannel.Find(audio, stereo.Id);
+            return hf == null ? targets : targets.Concat(new[] { hf }).ToList();
+        }
+
+        // 連線時先要求免持那一路，再要求立體聲。Windows 要等免持接好才讓立體聲出聲。
+        private static void RequestHandsFree(Audio audio, Stopwatch timer, List<string> timeline)
+        {
+            if (!HandsFreeTogether) return;
+            try
+            {
+                Endpoint hf = WithHandsFree(audio, Targets(audio)).FirstOrDefault(IsHandsFree);
+                if (hf == null) { timeline.Add("hf-none"); return; }
+                if (hf.State == 1) return;
+                long sent = timer.ElapsedMilliseconds;
+                int hr = NativeBluetoothAudio.Request(audio, hf.Id, true, false);
+                timeline.Add("hf@" + sent + "+" + (timer.ElapsedMilliseconds - sent) + "=" + hr.ToString("X8"));
+            }
+            catch (Exception error) { timeline.Add("hf-err@" + timer.ElapsedMilliseconds + ":" + error.GetType().Name); }
+        }
+
         private static void EnsureHandsFree(Audio audio, Stopwatch timer, List<string> timeline)
         {
             try
             {
-                Endpoint hf = PickHandsFreeToConnect(Targets(audio));
+                Endpoint hf = PickHandsFreeToConnect(WithHandsFree(audio, Targets(audio)));
                 if (hf == null) return;
                 long sent = timer.ElapsedMilliseconds;
                 int hr = NativeBluetoothAudio.Request(audio, hf.Id, true, false);
@@ -425,7 +453,7 @@ namespace AirPodsSwitch
                         {
                             // 重連前先記下「沒聲音」的現場，之後才能分辨真正原因、做自動偵測。
                             string diag = NoSoundDiagnostics.Capture(audio, initial.Id);
-                            bool hfOn = Targets(audio).Any(e => IsHandsFree(e) && e.State == 1);
+                            bool hfOn = WithHandsFree(audio, Targets(audio)).Any(e => IsHandsFree(e) && e.State == 1);
                             Program.Log("NOSOUND-DIAG " + diag + " handsfree=" + (hfOn ? "on" : "off") + " vol=" + (initial.VolumePercent.HasValue ? initial.VolumePercent.Value.ToString("0") : "?") + " muted=" + initial.Muted);
                             timeline.Add("diag@" + timer.ElapsedMilliseconds);
                             long sentOff = timer.ElapsedMilliseconds;
@@ -448,6 +476,7 @@ namespace AirPodsSwitch
                             if (endpoint == null) { Thread.Sleep(500); continue; }
                             if (connect || (endpoint.State == 1) != connect)
                             {
+                                if (connect) RequestHandsFree(audio, timer, timeline);
                                 long sent = timer.ElapsedMilliseconds;
                                 lastResult = NativeBluetoothAudio.Request(audio, endpoint.Id, connect, false);
                                 reconnectRequested = connect;
@@ -533,8 +562,10 @@ namespace AirPodsSwitch
                     {
                         Endpoint endpoint = Current(audio);
                         if (endpoint == null || endpoint.State == 1) return false;
+                        List<string> events = new List<string>();
+                        RequestHandsFree(audio, Stopwatch.StartNew(), events);
                         int hr = NativeBluetoothAudio.Request(audio, endpoint.Id, true, false);
-                        Program.Log("LATE RETRY hr=" + hr.ToString("X8"));
+                        Program.Log("LATE RETRY hr=" + hr.ToString("X8") + " " + string.Join(" ", events.ToArray()));
                         return hr >= 0;
                     }
                 }
@@ -762,6 +793,20 @@ namespace AirPodsSwitch
                 assert(SwitchOperations.PickHandsFreeToConnect(new[] { stereo, ep(hfOff.Name, 1) }) == null, "both on: nothing to do");
                 assert(SwitchOperations.PickHandsFreeToConnect(new[] { ep(stereo.Name, 8), hfOff }) == null, "stereo off: do not touch");
                 assert(SwitchOperations.PickHandsFreeToConnect(new[] { stereo, ep(hfOff.Name, 4) }) == null, "hands-free not present: skip");
+            });
+
+            test("HandsFreeLookup", () =>
+            {
+                // 2026-12-24：免持裝置在 Windows 11 是隱藏的，要靠名稱從登錄檔對出編號；對錯會連到別副耳機。
+                Dictionary<string, string> n = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+                    { "S1", "AirPods - Find My" }, { "H1", "AirPods - Find My Hands-Free" },
+                    { "S2", "G735 Gaming Headset" }, { "H2", "G735 Gaming Headset Hands-Free" },
+                    { "S3", "Buds Stereo" }, { "H3", "Buds Hands-Free AG Audio" }, { "X", "Realtek(R) Audio" } };
+                assert(string.Join(",", HandsFreeChannel.MatchIds("S1", n).ToArray()) == "H1", "must find the same headset's hands-free endpoint");
+                assert(string.Join(",", HandsFreeChannel.MatchIds("S2", n).ToArray()) == "H2", "must not pick another headset");
+                assert(string.Join(",", HandsFreeChannel.MatchIds("S3", n).ToArray()) == "H3", "older 'Stereo' / 'AG Audio' names must match");
+                assert(HandsFreeChannel.MatchIds("X", n).Count == 0, "speaker has no hands-free endpoint");
+                assert(HandsFreeChannel.MatchIds("missing", n).Count == 0 && HandsFreeChannel.MatchIds(null, n).Count == 0, "unknown id must be empty");
             });
 
             test("QuietPacing", () =>
