@@ -105,7 +105,9 @@ namespace AirPodsSwitch
     internal sealed class LoopbackMeter : IDisposable
     {
         internal const bool UsesLoopbackCapture = false;
-        internal const double PeakToRmsOffsetDb = 6.5;
+        // 峰值換算成「照人耳加權的平均大小」（iPhone 耳機音量用的就是這種分貝）要減多少。
+        // 2026-12-24 用 32 首流行歌離線量出來是 7.8；原本的 6.5 是估的，平均高估 1.3 dB、最多 3.7 dB。
+        internal const double PeakToRmsOffsetDb = 7.8;
         private static readonly double PeakToRmsLinear = Math.Pow(10.0, -PeakToRmsOffsetDb / 20.0);
         private const int WindowMs = 3000;
         private readonly object gate = new object();
