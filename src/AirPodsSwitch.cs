@@ -785,6 +785,14 @@ namespace AirPodsSwitch
                 assert(Math.Abs(10 * Math.Log10(ms) - expectedDb) < 0.01, "0.1 peak must map to " + expectedDb + " dBFS");
             });
 
+            test("PeakOffsetMatchesSongs", () =>
+            {
+                // 2026-12-24：32 首真實歌曲各自的最佳換算值（峰值減去人耳加權平均大小，單位 dB）。
+                double[] songs = { 5.6, 5.8, 6.4, 6.6, 6.7, 6.8, 6.8, 6.9, 6.9, 7.1, 7.1, 7.3, 7.3, 7.3, 7.7, 7.9, 7.9, 7.9, 8.0, 8.1, 8.2, 8.3, 8.5, 8.6, 8.8, 8.9, 8.9, 9.0, 9.2, 9.4, 9.5, 10.2 };
+                assert(Math.Abs(songs.Average() - LoopbackMeter.PeakToRmsOffsetDb) <= 0.3, "offset must match the average of real songs (" + songs.Average().ToString("0.0") + ")");
+                assert(songs.All(s => Math.Abs(s - LoopbackMeter.PeakToRmsOffsetDb) <= 3), "every song must be within 3 dB");
+            });
+
             test("HandsFreeRepair", () =>
             {
                 Func<string, uint, Endpoint> ep = (n, s) => new Endpoint { Id = n, Name = n, State = s, Target = true };
